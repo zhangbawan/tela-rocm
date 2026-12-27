@@ -556,6 +556,21 @@ __global__ void __launch_bounds__(k_threads) kernel(Conv3dParams p, Geo g) {
     const __nv_bfloat16* b = a + k_tile * ld;
 #pragma unroll
     for (int s = 0; s < KC; s += 16) {
+#if defined(TELA_HIP_GFX11)
+      tela_hip::wmma::v16bf fa[2], fb[2];
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        const uint4 v[2] = {*reinterpret_cast<const uint4*>(a + (wm * 32 + mi * 16 + lrow) * ld + s),
+                            *reinterpret_cast<const uint4*>(a + (wm * 32 + mi * 16 + lrow) * ld + s + 8)};
+        __builtin_memcpy(&fa[mi], v, sizeof v);
+      }
+#pragma unroll
+      for (int ni = 0; ni < 2; ++ni) {
+        const uint4 v[2] = {*reinterpret_cast<const uint4*>(b + (wn * 32 + ni * 16 + lrow) * ld + s),
+                            *reinterpret_cast<const uint4*>(b + (wn * 32 + ni * 16 + lrow) * ld + s + 8)};
+        __builtin_memcpy(&fb[ni], v, sizeof v);
+      }
+#else
       v8bf fa[2], fb[2];
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi) {
@@ -567,6 +582,7 @@ __global__ void __launch_bounds__(k_threads) kernel(Conv3dParams p, Geo g) {
         const uint4 v = *reinterpret_cast<const uint4*>(b + (wn * 32 + ni * 16 + lrow) * ld + s + lk);
         __builtin_memcpy(&fb[ni], &v, sizeof v);
       }
+#endif
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -587,7 +603,7 @@ __global__ void __launch_bounds__(k_threads) kernel(Conv3dParams p, Geo g) {
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-      for (int v = 0; v < 8; ++v) tile[(mi * 16 + lk + v) * k_epi_ld + col] = acc[mi][ni][v] + bias;
+      for (int v = 0; v < 8; ++v) tile[(mi * 16 + tela_hip::wmma::d_row(lane, v)) * k_epi_ld + col] = acc[mi][ni][v] + bias;
   }
   __syncthreads();
   const std::size_t out_base = std::size_t(to) * g.hw_out * p.c_out;
@@ -642,8 +658,8 @@ void launch(const Conv3dParams& p, cudaStream_t stream) {
 
 template <int BM, int BN, int BK, int WarpsM, int WarpsN, int Stages, int MinBlocks, bool NearUp2x, bool CIn12 = false>
 void launch_implicit_gemm(const Conv3dParams& p, cudaStream_t stream) {
-#if defined(TELA_HIP) && defined(TELA_HIP_GFX12)
-  // tela-rocm: every CUDA tile shape runs the RDNA4 WMMA kernel above; BK sets its K-step layout.
+#if defined(TELA_HIP) && (defined(TELA_HIP_GFX11) || defined(TELA_HIP_GFX12))
+  // tela-rocm: every CUDA tile shape runs the RDNA3/4 WMMA kernel above; BK sets its K-step layout.
   wmma_conv::launch<BK, NearUp2x, CIn12>(p, stream);
 #else
   constexpr int k_threads = WarpsM * WarpsN * 32;

@@ -109,7 +109,11 @@ __global__ void __launch_bounds__(igemm::threads) implicit_gemm_kernel(const voi
   load(0);
   store(0);
   __syncthreads();
+#if defined(TELA_HIP_GFX11)
+  const int frag = 0;
+#else
   const int frag = (lane >> 4) * 8 * elem;
+#endif
   for (int st = 0; st < steps; ++st) {
     const int cur = st & 1;
     if (st + 1 < steps) load(st + 1);
@@ -119,21 +123,37 @@ __global__ void __launch_bounds__(igemm::threads) implicit_gemm_kernel(const voi
     for (int u = 0; u < step_k / sub_k; ++u) {
       const int ub = u * sub_k * elem;
       if constexpr (is_int8) {
+#if defined(TELA_HIP_GFX11)
+        tela_hip::wmma::v4i fa[4], fb[2];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) fa[mi] = tela_hip::wmma::lds_v4i(at + mi * 16 * ld + ub);
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) fb[ni] = tela_hip::wmma::lds_v4i(bt + ni * 16 * ld + ub);
+#else
         v2i fa[4], fb[2];
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi) fa[mi] = tela_hip::wmma::lds_v2i(at + mi * 16 * ld + ub);
 #pragma unroll
         for (int ni = 0; ni < 2; ++ni) fb[ni] = tela_hip::wmma::lds_v2i(bt + ni * 16 * ld + ub);
+#endif
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
           for (int ni = 0; ni < 2; ++ni) acc[mi][ni] = tela_hip::wmma::mma_s8(fa[mi], fb[ni], acc[mi][ni]);
       } else {
+#if defined(TELA_HIP_GFX11)
+        tela_hip::wmma::v16h fa[4], fb[2];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) fa[mi] = *reinterpret_cast<const tela_hip::wmma::v16h*>(at + mi * 16 * ld + ub);
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) fb[ni] = *reinterpret_cast<const tela_hip::wmma::v16h*>(bt + ni * 16 * ld + ub);
+#else
         v8h fa[4], fb[2];
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi) fa[mi] = *reinterpret_cast<const v8h*>(at + mi * 16 * ld + ub);
 #pragma unroll
         for (int ni = 0; ni < 2; ++ni) fb[ni] = *reinterpret_cast<const v8h*>(bt + ni * 16 * ld + ub);
+#endif
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
@@ -145,7 +165,7 @@ __global__ void __launch_bounds__(igemm::threads) implicit_gemm_kernel(const voi
     __syncthreads();
   }
 
-  // D layout: lane l, element v holds row 8 * (l / 16) + v, column l % 16 of its 16 x 16 tile.
+  // D layout: lane l, element v holds row d_row(l, v), column l % 16 of its 16 x 16 tile.
 #pragma unroll
   for (int ni = 0; ni < 2; ++ni) {
     const int col = n0 + wn * 32 + ni * 16 + (lane & 15);
@@ -153,11 +173,11 @@ __global__ void __launch_bounds__(igemm::threads) implicit_gemm_kernel(const voi
     const float w_scale = is_int8 ? e.w_scale[col] : 1.f, bias = e.bias ? e.bias[col] : 0.f;
 #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
-      const int row0 = m0 + wm * 64 + mi * 16 + (lane >> 4) * 8;
+      const int row_base = m0 + wm * 64 + mi * 16;
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
-        const int row = row0 + v;
-        if (row >= e.rows) break;
+        const int row = row_base + tela_hip::wmma::d_row(lane, v);
+        if (row >= e.rows) continue;
         const float item_scale = is_int8 ? e.x_scale[row / e.rows_per_item] : 1.f;
         float out = fmaf(float(acc[mi][ni][v]), item_scale * w_scale, bias);
         const std::size_t at = std::size_t(row) * e.k + col;
