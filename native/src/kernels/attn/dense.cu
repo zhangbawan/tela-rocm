@@ -528,10 +528,14 @@ __device__ __forceinline__ float biased(int s) { return __int_as_float(int(unsig
 __device__ __forceinline__ int chunk_key(int r) { return 8 * ((r >> 1) & 1) + 2 * (r >> 2) + (r & 1); }
 
 struct WaveInt8 {
+#if defined(TELA_HIP_GFX11)
+  wm::v4i q[head_dim / 16];  // half-wave-replicated B fragments of this wave's queries
+#else
   wm::v2i q[head_dim / 16];  // B fragments of this wave's queries, one per 16-byte d step
+#endif
   float qs, m = -INFINITY, c = -INFINITY;
   float l[4] = {0.f, 0.f, 0.f, 0.f};  // per (key % 8) / 2 class, as the mma.sync quad lanes hold it
-  float o[head_dim / 16][8] = {};     // O: query 8 (lane / 16) + v, d = 16 dt + lane % 16
+  float o[head_dim / 16][8] = {};     // O: query d_row(lane, v), d = 16 dt + lane % 16
   bool live;
 };
 
@@ -560,6 +564,80 @@ __device__ __forceinline__ float row_lane(float x) {
   return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), dpp_row_share + N, 0xf, 0xf, true));
 }
 
+#if defined(TELA_HIP_GFX11)
+template <int Kb>
+__device__ __forceinline__ void score_block(uint32_t k_lane, const wm::v4i (&q)[head_dim / 16], const float2* ks,
+                                            int h1, float (&t)[8]) {
+  wm::v8i s = {};
+#pragma unroll
+  for (int ds = 0; ds < head_dim / 16; ++ds)
+    s = wm::mma_s8(wm::lds_v4i((k_lane ^ uint32_t(ds << 4)) + Kb * 16 * head_dim), q[ds], s);
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    const float2 kp = ks[16 * Kb + chunk_key(2 * v + h1)];
+    t[v] = fmaf(biased(s[v]), kp.x, kp.y);
+  }
+}
+
+// x is held per query (lane % 16); y[v] is x of query 2*v + (lane / 16) on gfx11.
+__device__ __forceinline__ void per_element(float x, float (&y)[8]) {
+  const int h1 = int(threadIdx.x & 31) >> 4;
+#pragma unroll
+  for (int v = 0; v < 8; ++v) y[v] = __shfl_sync(0xffffffffu, x, 2 * v + h1);
+}
+
+__device__ __forceinline__ void softmax_pv_wmma(uint32_t kt, const float2* ks, const float* vpeak, float pv_tau, int lane,
+                                                WaveInt8& w) {
+  const int h1 = lane >> 4, row = lane & 15, ck = chunk_key(row);
+  const uint32_t k_lane = (kt + ck * head_dim) ^ uint32_t((ck & 7) << 4);
+  const uint32_t v_lane = (kt + k_bytes + row * 64) ^ uint32_t(((row >> 1) & 3) << 4);
+  float t[tile / 16][8];
+  score_block<0>(k_lane, w.q, ks, h1, t[0]);
+  score_block<1>(k_lane, w.q, ks, h1, t[1]);
+  score_block<2>(k_lane, w.q, ks, h1, t[2]);
+  score_block<3>(k_lane, w.q, ks, h1, t[3]);
+  static_assert(tile / 16 == 4, "one score_block per 16 keys");
+  float top = -3e38f;
+#pragma unroll
+  for (int kb = 0; kb < tile / 16; ++kb)
+#pragma unroll
+    for (int v = 0; v < 8; ++v) top = fmaxf(top, t[kb][v]);
+  top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 16)) * w.qs;
+  if (!__any_sync(0xffffffffu, w.live && top > w.m + pv_tau)) return;
+
+  const float ref = fmaxf(w.m - 20.f, top), alpha = ex2_ftz(w.c - ref), bias = PvInt8::shift - ref;
+  w.c = ref;
+  w.m = fmaxf(w.m, ref);
+  wm::v4i p[tile / 16];
+  unsigned sum[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+  for (int kb = 0; kb < tile / 16; ++kb) {
+    float e[8];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) e[v] = ex2_ftz(fmaf(t[kb][v], w.qs, bias));
+    const int own0 = pack_u8x4(e[0], e[1], e[2], e[3]);
+    const int own1 = pack_u8x4(e[4], e[5], e[6], e[7]);
+    p[kb] = wm::pack_v4i_from_even_odd(own0, own1, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sum[j] = byte_sum(unsigned(p[kb][j]), sum[j]);
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) w.l[j] = fmaf(w.l[j], alpha, float(sum[j]));
+
+  float alpha_e[8];
+  per_element(alpha, alpha_e);
+#pragma unroll
+  for (int dt = 0; dt < head_dim / 16; ++dt) {
+    wm::v8i acc = {};
+#pragma unroll
+    for (int kb = 0; kb < tile / 16; ++kb)
+      acc = wm::mma_u8s8(p[kb], wm::lds_v4i((v_lane ^ uint32_t(kb << 4)) + dt * 16 * 64), acc);
+    const float u = vpeak[16 * dt + row];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) rescale_add(w.o[dt][v], alpha_e[v], float(acc[v]) * u);
+  }
+}
+#else
 // Scores of key block Kb: S^T rows 16 Kb + chunk_key(r), scaled by the pairs of row lane 4 Kb + v / 2.
 template <int Kb>
 __device__ __forceinline__ void score_block(uint32_t k_lane, const wm::v2i (&q)[head_dim / 16], float4 kp, float (&t)[8]) {
@@ -641,6 +719,7 @@ __device__ __forceinline__ void softmax_pv_wmma(uint32_t kt, const float2* ks, c
     for (int v = 0; v < 8; ++v) rescale_add(w.o[dt][v], alpha_e[v], float(acc[v]) * u);  // |acc| < 2^22: exact
   }
 }
+#endif
 
 // Copies one tile (K, V, key scales, V units: 1088 16-byte chunks) into smem through a register ring, so a tile's global
 // loads are in flight while the tile before it is computed. Chunk ranges are multiples of 32, so every branch below is
@@ -703,8 +782,13 @@ __global__ void __launch_bounds__(warps * 32) attend_dense_wmma(const Params p) 
     unsigned char* q8 = smem + warp * 16 * head_dim;
     float* qscale = reinterpret_cast<float*>(smem + block_rows * head_dim) + warp * 16;
     any_query = stage_queries(p, h, row0, lane, q8, qscale);
+#if defined(TELA_HIP_GFX11)
+#pragma unroll
+    for (int ds = 0; ds < head_dim / 16; ++ds) w.q[ds] = wm::lds_v4i(to_smem(q8) + swizzle_xor8(row, ds, head_dim));
+#else
 #pragma unroll
     for (int ds = 0; ds < head_dim / 16; ++ds) w.q[ds] = wm::lds_v2i(to_smem(q8) + swizzle_xor8(row, ds, head_dim) + half);
+#endif
     w.live = qscale[row] >= 0.f;
     w.qs = fmaxf(qscale[row], 0.f);
   }
@@ -730,7 +814,7 @@ __global__ void __launch_bounds__(warps * 32) attend_dense_wmma(const Params p) 
   per_element(1.f / ((w.l[0] + w.l[1]) + (w.l[2] + w.l[3])), inv_e);
 #pragma unroll
   for (int v = 0; v < 8; ++v) {
-    const int r = row0 + half + v;
+    const int r = row0 + wm::d_row(lane, v);
     const int e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;  // as store_dense_output
     if (e < 0 || e >= p.src.queries) continue;
     __nv_bfloat16* dst = p.out + std::size_t(e) * (p.out_heads * head_dim) + h * head_dim + row;
@@ -746,7 +830,7 @@ void launch(Params p, cudaStream_t stream) {
     if (tela::kernels::device_has_fp4() && detail::try_launch_dense_fp8_tma_120a(p, stream)) return;
   }
   constexpr int bytes = Smem<Pv, stages>::total_bytes;
-#if defined(TELA_HIP) && defined(TELA_HIP_GFX12)
+#if defined(TELA_HIP) && (defined(TELA_HIP_GFX11) || defined(TELA_HIP_GFX12))
   if constexpr (std::is_same_v<Pv, PvInt8>) {  // tela-rocm
     const dim3 grid((p.rows + warps * 16 - 1) / (warps * 16), p.heads);
     configure_smem<attend_dense_wmma<warps, stages>>(Smem<Pv, stages>::bytes);
