@@ -1,5 +1,8 @@
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/flash/flash.h"
+#if defined(TELA_HIP)
+#include "tela_hip/wmma.h"
+#endif
 
 #include "core/check.h"
 #include "core/math.h"
@@ -637,8 +640,319 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   }
 }
 
+#if defined(TELA_HIP) && defined(TELA_HIP_GFX11)
+namespace wm = tela_hip::wmma;
+
+template <class T>
+struct WmmaTraits;
+
+template <>
+struct WmmaTraits<__half> {
+  using Vec16 = wm::v16h;
+  using Elem = _Float16;
+  static __device__ __forceinline__ wm::v8f dot(Vec16 a, Vec16 b, wm::v8f c) { return wm::mma_f16(a, b, c); }
+  static __device__ __forceinline__ uint32_t pack2(float a, float b) { return pack_f16(a, b); }
+  static __device__ __forceinline__ __half from_f(float v) { return __float2half_rn(v); }
+  static __device__ __forceinline__ float ex2_fast(float x) {
+#if defined(TELA_HIP_DEV_GFX11)
+    return __builtin_amdgcn_exp2f(x);
+#else
+    return exp2f(x);
+#endif
+  }
+};
+
+template <>
+struct WmmaTraits<__nv_bfloat16> {
+  using Vec16 = wm::v16bf;
+  using Elem = __bf16;
+  static __device__ __forceinline__ wm::v8f dot(Vec16 a, Vec16 b, wm::v8f c) { return wm::mma_bf16(a, b, c); }
+  static __device__ __forceinline__ uint32_t pack2(float a, float b) { return pack_bf16(a, b); }
+  static __device__ __forceinline__ __nv_bfloat16 from_f(float v) { return __float2bfloat16_rn(v); }
+  static __device__ __forceinline__ float ex2_fast(float x) {
+#if defined(TELA_HIP_DEV_GFX11)
+    return __builtin_amdgcn_exp2f(x);
+#else
+    return exp2f(x);
+#endif
+  }
+};
+
+// Build a half-wave-replicated 16-element FP16/BF16 vector [r0..r15] from 4 packed pairs per lane
+// (h1==0 holds even keys [0,2],[4,6],[8,10],[12,14]; h1==1 holds odd keys [1,3],[5,7],[9,11],[13,15]).
+template <class T>
+__device__ __forceinline__ typename WmmaTraits<T>::Vec16 pack_v16_from_even_odd(const uint32_t (&w)[4], int h1) {
+  uint32_t p_words[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t other = __shfl_xor_sync(0xffffffffu, w[i], 16);
+    const uint32_t ev = h1 ? other : w[i];
+    const uint32_t od = h1 ? w[i] : other;
+#if defined(TELA_HIP_DEV_GFX11)
+    p_words[2 * i + 0] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+    p_words[2 * i + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+#else
+    p_words[2 * i + 0] = ev;
+    p_words[2 * i + 1] = od;
+#endif
+  }
+  typename WmmaTraits<T>::Vec16 out;
+  __builtin_memcpy(&out, p_words, sizeof(out));
+  return out;
+}
+
+template <int D, int warps>
+constexpr int wmma_smem_bytes_for =
+    (warps * 16 * k_row_bytes<D> > 2 * k_tile * k_row_bytes<D>) ? (warps * 16 * k_row_bytes<D>)
+                                                                 : (2 * k_tile * k_row_bytes<D>);
+
+template <int D, int warps, bool is_causal, class T>
+__global__ void __launch_bounds__(warps * 32) attend_wmma(Args a, int max_tiles) {
+  using Wt = WmmaTraits<T>;
+  using Vec16 = typename Wt::Vec16;
+  using Elem = typename Wt::Elem;
+  constexpr int D_pad = k_pad<D>;
+  constexpr int threads = warps * 32;
+  constexpr int Br = warps * 16;
+  constexpr int chunks = D_pad / 8;
+  constexpr int valid_chunks = D / 8;
+  constexpr int k_iters = D_pad / 16;
+  constexpr int half_bytes = k_tile * k_row_bytes<D>;
+  const float scale_log2 = (1.f / sqrtf(float(D))) * log2_e;
+  const float bias_to_logit = sqrtf(float(D));
+
+  extern __shared__ __align__(128) unsigned char smem[];
+  __shared__ int seg_info[4];
+
+  const int tid = int(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row = lane & 15;
+  const int h1 = lane >> 4;
+  const int h = int(blockIdx.y);
+  const int kv_h = h / (a.q_heads / a.kv_heads);
+  const int tile_idx = is_causal ? (max_tiles - 1 - int(blockIdx.x)) : int(blockIdx.x);
+
+  int seg_begin = 0, seg_end = a.rows, q_local0 = tile_idx * Br;
+  if (a.segments != nullptr && a.segment_count > 1) {
+    if (tid == 0) {
+      int acc = 0, sb = 0, se = 0, ql = -1;
+      for (int s = 0; s < a.segment_count; ++s) {
+        const int b = a.segments[s];
+        const int e = a.segments[s + 1];
+        const int nt = (e - b + Br - 1) / Br;
+        if (tile_idx < acc + nt) {
+          sb = b;
+          se = e;
+          ql = (tile_idx - acc) * Br;
+          break;
+        }
+        acc += nt;
+      }
+      seg_info[0] = sb;
+      seg_info[1] = se;
+      seg_info[2] = ql;
+    }
+    __syncthreads();
+    seg_begin = seg_info[0];
+    seg_end = seg_info[1];
+    q_local0 = seg_info[2];
+    if (q_local0 < 0) return;
+  } else {
+    if (q_local0 >= seg_end) return;
+  }
+
+  const int seg_len = seg_end - seg_begin;
+  const uint32_t base = to_smem(smem);
+
+  {
+    const T* q_seg = reinterpret_cast<const T*>(a.q) + std::size_t(seg_begin) * a.row_stride + std::size_t(h) * a.head_stride;
+    constexpr int q_chunks = Br * chunks;
+#pragma unroll
+    for (int idx = tid; idx < q_chunks; idx += threads) {
+      const int r = idx / chunks;
+      const int c = idx - r * chunks;
+      const int ql = q_local0 + r;
+      const bool valid = (ql < seg_len) && (c < valid_chunks);
+      const T* src = valid ? (q_seg + std::size_t(ql) * a.row_stride + c * 8) : q_seg;
+      cp_async16_z(base + swizzle<D>(r, c), src, valid ? 16 : 0);
+    }
+    __syncthreads();
+  }
+
+  // Load half-wave-replicated Q fragments: lane l holds query row (l&15) and all 16 elements of each kc step.
+  Vec16 qa[k_iters];
+#pragma unroll
+  for (int kc = 0; kc < k_iters; ++kc) {
+    const uint4 v0 = *reinterpret_cast<const uint4*>(smem + swizzle<D>(warp * 16 + row, 2 * kc));
+    const uint4 v1 = *reinterpret_cast<const uint4*>(smem + swizzle<D>(warp * 16 + row, 2 * kc + 1));
+    const uint4 pair[2] = {v0, v1};
+    __builtin_memcpy(&qa[kc], pair, sizeof(pair));
+  }
+  __syncthreads();
+
+  const int kv_len = (a.segments != nullptr && a.segment_count > 1) ? seg_len : a.kv_rows;
+  const T* k_ptr = reinterpret_cast<const T*>(a.k);
+  const T* v_ptr = reinterpret_cast<const T*>(a.v);
+  const T* p_ptr = reinterpret_cast<const T*>(a.prefix);
+  const int prefix_rows = (p_ptr != nullptr && a.prefix_rows > 0) ? a.prefix_rows : 0;
+  const int n_prefix_tiles = (prefix_rows + k_tile - 1) / k_tile;
+  const int max_seg_k = is_causal ? min(kv_len, q_local0 + Br) : kv_len;
+  const int total_tiles = n_prefix_tiles + (max_seg_k + k_tile - 1) / k_tile;
+
+  const int p_stride = (a.prefix_stride > 0) ? a.prefix_stride : prefix_rows;
+  const T* pk_base = (prefix_rows > 0) ? (p_ptr + std::size_t(kv_h) * p_stride * D) : k_ptr;
+  const T* pv_base = (prefix_rows > 0) ? (p_ptr + std::size_t(a.kv_heads + kv_h) * p_stride * D) : v_ptr;
+  const T* sk_base = k_ptr + std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
+  const T* sv_base = v_ptr + std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
+
+  constexpr int kv_chunks = k_tile * chunks;
+  constexpr int kv_steps = (kv_chunks + threads - 1) / threads;
+  auto issue_tile = [&](const T* src_base, int k0, int row_limit, std::size_t stride, uint32_t slot_base) {
+    const bool full_rows = (k0 + k_tile <= row_limit);
+    const T* tile_ptr = src_base + std::size_t(k0) * stride;
+#pragma unroll
+    for (int st = 0; st < kv_steps; ++st) {
+      const int idx = tid + st * threads;
+      if (kv_chunks % threads != 0 && idx >= kv_chunks) break;
+      const int r = idx / chunks;
+      const int c = idx - r * chunks;
+      const bool valid = (full_rows || (k0 + r < row_limit)) && (c < valid_chunks);
+      const T* src = valid ? (tile_ptr + std::size_t(r) * stride + c * 8) : src_base;
+      cp_async16_z(slot_base + swizzle<D>(r, c), src, valid ? 16 : 0);
+    }
+  };
+  auto issue_half = [&](int t, bool is_v, uint32_t slot_base) {
+    if (t < n_prefix_tiles) {
+      issue_tile(is_v ? pv_base : pk_base, t * k_tile, prefix_rows, std::size_t(D), slot_base);
+      return;
+    }
+    issue_tile(is_v ? sv_base : sk_base, (t - n_prefix_tiles) * k_tile, kv_len, std::size_t(a.kv_row_stride), slot_base);
+  };
+
+  wm::v8f o[k_iters] = {};
+  float m = -3e38f;
+  float l = 0.f;
+  const int q_local = q_local0 + warp * 16 + row;
+  const int q_global = seg_begin + q_local;
+  const bool hot_bias = (a.key_bias != nullptr) && (q_global >= a.bias_row0) && (q_global < a.bias_row1);
+
+  for (int t = 0; t < total_tiles; ++t) {
+    issue_half(t, false, base);
+    issue_half(t, true, base + half_bytes);
+    __syncthreads();
+
+    // S^T = K * Q^T: lane l elem v holds query row=(l&15), key 16*kb + 2*v + h1.
+    wm::v8f s[4] = {};
+#pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+#pragma unroll
+      for (int kc = 0; kc < k_iters; ++kc) {
+        const uint4 k0 = *reinterpret_cast<const uint4*>(smem + swizzle<D>(16 * kb + row, 2 * kc));
+        const uint4 k1 = *reinterpret_cast<const uint4*>(smem + swizzle<D>(16 * kb + row, 2 * kc + 1));
+        const uint4 kp[2] = {k0, k1};
+        Vec16 kf;
+        __builtin_memcpy(&kf, kp, sizeof(kf));
+        s[kb] = Wt::dot(kf, qa[kc], s[kb]);
+      }
+    }
+
+    // Mask & additive key bias.
+    if (t < n_prefix_tiles) {
+      const int k0 = t * k_tile;
+#pragma unroll
+      for (int kb = 0; kb < 4; ++kb)
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          const int key = k0 + 16 * kb + 2 * v + h1;
+          if (key >= prefix_rows) s[kb][v] = -INFINITY;
+          else if (hot_bias) s[kb][v] += a.key_bias[key] * bias_to_logit;
+        }
+    } else {
+      const int k0 = (t - n_prefix_tiles) * k_tile;
+#pragma unroll
+      for (int kb = 0; kb < 4; ++kb)
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          const int key = k0 + 16 * kb + 2 * v + h1;
+          if ((is_causal && key > q_local) || key >= kv_len) s[kb][v] = -INFINITY;
+          else if (hot_bias) s[kb][v] += a.key_bias[prefix_rows + key] * bias_to_logit;
+        }
+    }
+
+    // Online softmax rescale across both halves of the wave for query row=(l&15).
+    float top = -3e38f;
+#pragma unroll
+    for (int kb = 0; kb < 4; ++kb)
+#pragma unroll
+      for (int v = 0; v < 8; ++v) top = fmaxf(top, s[kb][v]);
+    top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 16)) * scale_log2;
+    const bool up = top > m;
+    if (__any_sync(0xffffffffu, up)) {
+      const float alpha = up ? Wt::ex2_fast(m - top) : 1.f;
+      m = up ? top : m;
+      l *= alpha;
+#pragma unroll
+      for (int dt = 0; dt < k_iters; ++dt)
+#pragma unroll
+        for (int v = 0; v < 8; ++v) o[dt][v] *= alpha;
+    }
+
+    // O^T = V^T * P^T, outer loop over kb keeps register pressure low.
+    const unsigned char* v_smem = smem + half_bytes;
+    float own_sum = 0.f;
+#pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+      float e[8];
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        e[v] = Wt::ex2_fast(fmaf(s[kb][v], scale_log2, -m));
+        own_sum += e[v];
+      }
+      const uint32_t w[4] = {Wt::pack2(e[0], e[1]), Wt::pack2(e[2], e[3]),
+                             Wt::pack2(e[4], e[5]), Wt::pack2(e[6], e[7])};
+      const Vec16 p_kb = pack_v16_from_even_odd<T>(w, h1);
+#pragma unroll
+      for (int dt = 0; dt < k_iters; ++dt) {
+        Vec16 vf;
+        const int vc = 2 * dt + (row >> 3);
+        const int ve = (row & 7) * 2;
+#pragma unroll
+        for (int k = 0; k < 16; ++k)
+          vf[k] = *reinterpret_cast<const Elem*>(v_smem + swizzle<D>(16 * kb + k, vc) + ve);
+        o[dt] = Wt::dot(vf, p_kb, o[dt]);
+      }
+    }
+    l += own_sum + __shfl_xor_sync(0xffffffffu, own_sum, 16);
+    __syncthreads();
+  }
+
+  if (q_local >= seg_len) return;
+  const float inv = l > 0.f ? (1.f / l) : 0.f;
+  T* dst = reinterpret_cast<T*>(a.out) + std::size_t(q_global) * (a.q_heads * D) + std::size_t(h) * D;
+#pragma unroll
+  for (int dt = 0; dt < k_iters; ++dt)
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const int d = 16 * dt + 2 * v + h1;
+      if (d < D) dst[d] = Wt::from_f(o[dt][v] * inv);
+    }
+}
+#endif
+
 template <int D, int warps, bool is_causal, class T>
 void launch_attend(const Args& a, cudaStream_t stream) {
+#if defined(TELA_HIP) && defined(TELA_HIP_GFX11)
+  constexpr int bytes = wmma_smem_bytes_for<D, warps>;
+  if constexpr (bytes >= 32 * 1024) configure_smem<attend_wmma<D, warps, is_causal, T>, true>(bytes);
+  constexpr int Br = warps * 16;
+  const int segs = (a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1;
+  const int max_tiles = (a.rows + segs * (Br - 1)) / Br;
+  if (max_tiles <= 0) return;
+  const dim3 grid(max_tiles, a.q_heads);
+  attend_wmma<D, warps, is_causal, T><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
+  CUDA_CHECK(cudaGetLastError());
+#else
   constexpr int bytes = smem_bytes_for<D, warps>;
   if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, T>, true>(bytes);
   constexpr int Br = warps * 16;
@@ -648,6 +962,7 @@ void launch_attend(const Args& a, cudaStream_t stream) {
   const dim3 grid(max_tiles, a.q_heads);
   attend_kernel<D, warps, is_causal, T><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
   CUDA_CHECK(cudaGetLastError());
+#endif
 }
 
 template <int D, class T>
@@ -668,7 +983,11 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     else launch_attend<128, 4, false, T>(a, stream);
     return;
   } else {
+#if defined(TELA_HIP) && defined(TELA_HIP_GFX11)
+    if (tela::kernels::device_smem_per_sm() >= 2 * wmma_smem_bytes_for<D, 8> + 1024) {
+#else
     if (tela::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
+#endif
       if (a.mask == Mask::causal) launch_attend<D, 8, true, T>(a, stream);
       else launch_attend<D, 8, false, T>(a, stream);
       return;
