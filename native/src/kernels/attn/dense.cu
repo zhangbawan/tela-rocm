@@ -746,7 +746,7 @@ void launch(Params p, cudaStream_t stream) {
     if (tela::kernels::device_has_fp4() && detail::try_launch_dense_fp8_tma_120a(p, stream)) return;
   }
   constexpr int bytes = Smem<Pv, stages>::total_bytes;
-#if defined(TELA_HIP)
+#if defined(TELA_HIP) && defined(TELA_HIP_GFX12)
   if constexpr (std::is_same_v<Pv, PvInt8>) {  // tela-rocm
     const dim3 grid((p.rows + warps * 16 - 1) / (warps * 16), p.heads);
     configure_smem<attend_dense_wmma<warps, stages>>(Smem<Pv, stages>::bytes);

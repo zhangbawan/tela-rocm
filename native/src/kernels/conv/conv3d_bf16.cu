@@ -9,7 +9,8 @@
 
 #include <algorithm>
 #include <cstdint>
-#if defined(TELA_HIP)  // tela-rocm: std::conditional_t for the WMMA kernel's load chunks
+#if defined(TELA_HIP)  // tela-rocm: std::conditional_t and WMMA wrappers
+#include "tela_hip/wmma.h"
 #include <type_traits>
 #endif
 
@@ -570,7 +571,7 @@ __global__ void __launch_bounds__(k_threads) kernel(Conv3dParams p, Geo g) {
       for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
         for (int ni = 0; ni < 2; ++ni)
-          acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa[mi], fb[ni], acc[mi][ni]);
+          acc[mi][ni] = tela_hip::wmma::mma_bf16(fa[mi], fb[ni], acc[mi][ni]);
     }
     if (more) store((k + 1) & 1);
     __syncthreads();
@@ -641,7 +642,7 @@ void launch(const Conv3dParams& p, cudaStream_t stream) {
 
 template <int BM, int BN, int BK, int WarpsM, int WarpsN, int Stages, int MinBlocks, bool NearUp2x, bool CIn12 = false>
 void launch_implicit_gemm(const Conv3dParams& p, cudaStream_t stream) {
-#if defined(TELA_HIP)
+#if defined(TELA_HIP) && defined(TELA_HIP_GFX12)
   // tela-rocm: every CUDA tile shape runs the RDNA4 WMMA kernel above; BK sets its K-step layout.
   wmma_conv::launch<BK, NearUp2x, CIn12>(p, stream);
 #else

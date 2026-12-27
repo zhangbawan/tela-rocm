@@ -1167,7 +1167,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
     }
   }
   const int dense_rows = dims.rows - dims.sink_first * tile;
-#if defined(TELA_HIP)
+#if defined(TELA_HIP) && defined(TELA_HIP_GFX12)
   if constexpr (!use_fp8) {  // tela-rocm
     if (dense_rows > 0) {
       constexpr int d_warps = 8, dense_smem = 2 * (2 * tile_bytes + tile * 8);

@@ -781,7 +781,7 @@ void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int 
   ptx::configure_smem<attend_dec_quant_kernel<IsFp8, OutputBf16>, true>(0);
   prepare_kv_dec_quant_kernel<IsFp8><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs);
   CUDA_CHECK(cudaGetLastError());
-#if defined(TELA_HIP)
+#if defined(TELA_HIP) && defined(TELA_HIP_GFX12)
   if constexpr (!IsFp8) {  // tela-rocm
     attend_dec_wmma<OutputBf16><<<agrid, 256, 0, stream>>>(qkv, rope, bufs, S, q_out, s_out, s_out_stride, bf16_out);
     CUDA_CHECK(cudaGetLastError());

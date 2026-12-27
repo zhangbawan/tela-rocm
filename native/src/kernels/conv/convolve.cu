@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(igemm::threads) implicit_gemm_kernel(const voi
         for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
           for (int ni = 0; ni < 2; ++ni)
-            acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa[mi], fb[ni], acc[mi][ni]);
+            acc[mi][ni] = tela_hip::wmma::mma_f16(fa[mi], fb[ni], acc[mi][ni]);
       }
     }
     if (st + 1 < steps) store(cur ^ 1);

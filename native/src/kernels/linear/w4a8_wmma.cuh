@@ -262,7 +262,7 @@ __device__ __forceinline__ void add_low_rank(const Args& a, int bm, int bn, v8f 
       for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni)
-          acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa[mi], fb[ni], acc[mi][ni]);
+          acc[mi][ni] = tela_hip::wmma::mma_bf16(fa[mi], fb[ni], acc[mi][ni]);
     }
   }
 }
@@ -329,7 +329,7 @@ __device__ __forceinline__ void quantize_epilogue(std::uint8_t* smem, const Args
     const uint4 lv = __ldg(reinterpret_cast<const uint4*>(l_row + k0));
     __builtin_memcpy(&fx, &xv, sizeof xv);
     __builtin_memcpy(&fl, &lv, sizeof lv);
-    t = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fx, fl, t);
+    t = tela_hip::wmma::mma_bf16(fx, fl, t);
   }
   // One rows x 32 slice per column group, in the layout of epilogue_lora_down_r32: each element is written once
   // and reduce_lora_t_r32 sums the slices in a fixed order.
