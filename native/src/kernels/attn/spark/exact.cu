@@ -440,27 +440,119 @@ namespace wm = tela_hip::wmma;
 
 __device__ __forceinline__ int chunk_key(int r) { return 8 * ((r >> 1) & 1) + 2 * (r >> 2) + (r & 1); }
 
-struct Wave {
 #if defined(TELA_HIP_GFX11)
-  wm::v4i q[head_dim / 16];  // half-wave-replicated B fragments of this wave's queries
+__device__ __forceinline__ float spark_ex2_ftz(float x) { return __builtin_amdgcn_exp2f(x); }
+__device__ __forceinline__ int spark_pack_u8x4(float a, float b, float c, float d) {
+  unsigned r = __builtin_amdgcn_cvt_pk_u8_f32(a, 0, 0u);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(b, 1, r);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(c, 2, r);
+  return int(__builtin_amdgcn_cvt_pk_u8_f32(d, 3, r));
+}
+__device__ __forceinline__ unsigned spark_byte_sum(unsigned x, unsigned acc) { return __builtin_amdgcn_sad_u8(x, 0u, acc); }
+__device__ __forceinline__ void spark_rescale_add(float& o, float alpha, float x) {
+  asm("v_fma_f32 %0, %0, %1, %2" : "+v"(o) : "v"(alpha), "v"(x));
+}
+
+struct Wave {
+  float qs, m = k_neg, c = k_neg, l = 0.f;
+  float o[head_dim / 16][8] = {};  // O^T: d = 16 dt + d_row(lane, v)
+};
+
+// Stage this wave's 16 x 128B query rows into LDS (4 x uint4 per lane) to avoid holding 32 VGPRs of Q across loops.
+__device__ __forceinline__ void stage_wave_q(const ExactParams& pm, int h, int q_row0, int lane,
+                                             std::int8_t* q_smem, float& qs) {
+  const int r = min(q_row0 + (lane & 15), pm.rows - 1);
+  const std::int8_t* src = pm.q + (std::size_t(h) * pm.rows + r) * head_dim;
+  std::int8_t* dst = q_smem + (lane & 15) * head_dim;
+  const int h1 = lane >> 4;
+#pragma unroll
+  for (int i = 0; i < head_dim / 32; ++i) {
+    const int off = (i * 2 + h1) * 16;
+    *reinterpret_cast<uint4*>(dst + off) = *reinterpret_cast<const uint4*>(src + off);
+  }
+  qs = pm.q_scale[std::size_t(h) * pm.rows + r] * k_scale_log2;
+}
+
+__device__ __forceinline__ void wave_tile_gfx11(uint32_t kt, const float2* pairs, uint32_t q_lds, int lane,
+                                                float pv_tau, Wave& w, bool is_guarded, int base = 0, int tiles = 0,
+                                                std::uint32_t bits0 = 0, std::uint32_t bits1 = 0) {
+  const int h1 = lane >> 4, row = lane & 15, ck = chunk_key(row);
+  float t[tile / 16][8];
+  float bmax = w.m - 20.f;
+  bool has = !is_guarded;
+#pragma unroll
+  for (int kb = 0; kb < tile / 16; ++kb) {
+    wm::v8i s = {};
+#pragma unroll
+    for (int ds = 0; ds < head_dim / 16; ++ds)
+      s = wm::mma_s8(wm::lds_v4i(kt + ptx::swizzle_xor8(16 * kb + ck, ds, k_row)), wm::lds_v4i(q_lds + 16 * ds), s);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const int c = 16 * kb + chunk_key(2 * v + h1);
+      float2 k2 = pairs[c];
+      if (is_guarded) {
+        const int local = key_of(c);
+        const bool is_live = (base + local) < tiles && ((local < 32 ? bits0 : bits1) & (1u << (local & 31)));
+        k2 = is_live ? k2 : make_float2(0.f, k_neg);
+      }
+      const float val = fmaf(__int2float_rn(s[v]), w.qs * k2.x, k2.y);
+      t[kb][v] = val;
+      if (is_guarded) {
+        if (val > k_masked) {
+          has = true;
+          bmax = fmaxf(bmax, val);
+        }
+      } else {
+        bmax = fmaxf(bmax, val);
+      }
+    }
+  }
+  bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 16));
+  if (is_guarded) has |= bool(__shfl_xor_sync(0xffffffffu, int(has), 16));
+  if (!__any_sync(0xffffffffu, has && bmax > w.m + pv_tau)) return;
+
+  if (is_guarded && !has) bmax = w.c;
+  const float alpha = spark_ex2_ftz(w.c - bmax);
+  w.c = bmax;
+  w.m = fmaxf(w.m, bmax);
+  const float ref = is_guarded && !has ? -3.0e38f : 7.99435344f - bmax;
+  wm::v4i p[tile / 16];
+  unsigned li = 0u;
+#pragma unroll
+  for (int kb = 0; kb < tile / 16; ++kb) {
+    float e[8];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) e[v] = spark_ex2_ftz(t[kb][v] + ref);
+    const int own0 = spark_pack_u8x4(e[0], e[1], e[2], e[3]);
+    const int own1 = spark_pack_u8x4(e[4], e[5], e[6], e[7]);
+    p[kb] = wm::pack_v4i_from_even_odd(own0, own1, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) li = spark_byte_sum(unsigned(p[kb][j]), li);
+  }
+  w.l = fmaf(w.l, alpha, __int2float_rn(std::int32_t(li)));
+
+  const uint32_t vt = kt + tile_bytes;
+#pragma unroll
+  for (int dt = 0; dt < head_dim / 16; ++dt) {
+    wm::v8i acc = {};
+#pragma unroll
+    for (int kb = 0; kb < tile / 16; ++kb) acc = wm::mma_s8u8(wm::lds_v4i(vt + ptx::swizzle64(16 * dt + row, kb)), p[kb], acc);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) spark_rescale_add(w.o[dt][v], alpha, __int2float_rn(acc[v]));
+  }
+}
 #else
+struct Wave {
   wm::v2i q[head_dim / 16];  // B fragments of this wave's queries, one per 16-byte d step
-#endif
   float qs, m = k_neg, c = k_neg, l = 0.f;
   float o[head_dim / 16][8] = {};  // O^T: d = 16 dt + d_row(lane, v)
 };
 
 __device__ __forceinline__ void load_wave(const ExactParams& pm, int h, int q_row0, int lane, Wave& w) {
   const int r = min(q_row0 + (lane & 15), pm.rows - 1);
-#if defined(TELA_HIP_GFX11)
-  const std::int8_t* src = pm.q + (std::size_t(h) * pm.rows + r) * head_dim;
-#pragma unroll
-  for (int ds = 0; ds < head_dim / 16; ++ds) w.q[ds] = *reinterpret_cast<const wm::v4i*>(src + 16 * ds);
-#else
   const std::int8_t* src = pm.q + (std::size_t(h) * pm.rows + r) * head_dim + 8 * (lane >> 4);
 #pragma unroll
   for (int ds = 0; ds < head_dim / 16; ++ds) w.q[ds] = *reinterpret_cast<const wm::v2i*>(src + 16 * ds);
-#endif
   w.qs = pm.q_scale[std::size_t(h) * pm.rows + r] * k_scale_log2;
 }
 
@@ -475,22 +567,6 @@ __device__ __forceinline__ void wave_tile(uint32_t kt, const float2* pairs, int 
 #pragma unroll
   for (int kb = 0; kb < tile / 16; ++kb) {
     wm::v8i s = {};
-#if defined(TELA_HIP_GFX11)
-#pragma unroll
-    for (int ds = 0; ds < head_dim / 16; ++ds)
-      s = wm::mma_s8(wm::lds_v4i(kt + ptx::swizzle_xor8(16 * kb + chunk_key(row), ds, k_row)), w.q[ds], s);
-#pragma unroll
-    for (int v = 0; v < 8; ++v) {
-      const int c = 16 * kb + chunk_key(2 * v + h1);
-      float2 k2 = pairs[c];
-      if constexpr (is_guarded) {
-        const int local = key_of(c);
-        const bool is_live = (base + local) < tiles && ((local < 32 ? bits0 : bits1) & (1u << (local & 31)));
-        k2 = is_live ? k2 : make_float2(0.f, k_neg);
-      }
-      t[kb][v] = fmaf(__int2float_rn(s[v]), w.qs * k2.x, k2.y);
-    }
-#else
 #pragma unroll
     for (int ds = 0; ds < head_dim / 16; ++ds)
       s = wm::mma_s8(wm::lds_v2i(kt + ptx::swizzle_xor8(16 * kb + chunk_key(row), ds, k_row) + half), w.q[ds], s);
@@ -507,7 +583,6 @@ __device__ __forceinline__ void wave_tile(uint32_t kt, const float2* pairs, int 
       t[kb][v] = fmaf(__int2float_rn(s[v]), w.qs * k2.x, k2.y);
       t[kb][v + 1] = fmaf(__int2float_rn(s[v + 1]), w.qs * k2.z, k2.w);
     }
-#endif
   }
 #pragma unroll
   for (int kb = 0; kb < tile / 16; ++kb)
@@ -531,32 +606,6 @@ __device__ __forceinline__ void wave_tile(uint32_t kt, const float2* pairs, int 
   w.c = bmax;
   w.m = fmaxf(w.m, bmax);
   const float ref = is_guarded && !has ? -3.0e38f : 7.99435344f - bmax;
-#if defined(TELA_HIP_GFX11)
-  wm::v4i p[tile / 16];
-  unsigned li = 0u;
-#pragma unroll
-  for (int kb = 0; kb < tile / 16; ++kb) {
-    float e[8];
-#pragma unroll
-    for (int v = 0; v < 8; ++v) e[v] = ptx::ex2(t[kb][v] + ref);
-    const int own0 = int(ptx::pack_u8(e[0], e[1], e[2], e[3]));
-    const int own1 = int(ptx::pack_u8(e[4], e[5], e[6], e[7]));
-    p[kb] = wm::pack_v4i_from_even_odd(own0, own1, lane);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) li = __dp4a(unsigned(p[kb][j]), 0x01010101u, li);
-  }
-  w.l = fmaf(w.l, alpha, __int2float_rn(std::int32_t(li)));
-
-  const uint32_t vt = kt + tile_bytes;
-#pragma unroll
-  for (int dt = 0; dt < head_dim / 16; ++dt) {
-    wm::v8i acc = {};
-#pragma unroll
-    for (int kb = 0; kb < tile / 16; ++kb) acc = wm::mma_s8u8(wm::lds_v4i(vt + ptx::swizzle64(16 * dt + row, kb)), p[kb], acc);
-#pragma unroll
-    for (int v = 0; v < 8; ++v) w.o[dt][v] = fmaf(w.o[dt][v], alpha, __int2float_rn(acc[v]));
-  }
-#else
   wm::v2i p[tile / 16];
   unsigned own = 0u;
 #pragma unroll
@@ -581,8 +630,8 @@ __device__ __forceinline__ void wave_tile(uint32_t kt, const float2* pairs, int 
 #pragma unroll
     for (int v = 0; v < 8; ++v) w.o[dt][v] = fmaf(w.o[dt][v], alpha, __int2float_rn(acc[v]));
   }
-#endif
 }
+#endif
 
 __device__ __forceinline__ void store_wave(const ExactParams& pm, int h, int q_row0, int lane, const Wave& w) {
   const int r = q_row0 + (lane & 15), h1 = lane >> 4, half = 8 * h1;
@@ -637,7 +686,14 @@ __global__ void __launch_bounds__(d_warps * 32) exact_dense_wmma(const ExactPara
   constexpr int stage_kv = 2 * tile_bytes, ss_off = 2 * stage_kv;
   const int q_row0 = block_row0 + (tid >> 5) * 16;
   Wave w;
+#if defined(TELA_HIP_GFX11)
+  constexpr int q_off = ss_off + 2 * tile * 8;
+  std::int8_t* q_smem = reinterpret_cast<std::int8_t*>(smem + q_off) + (tid >> 5) * 16 * head_dim;
+  stage_wave_q(pm, h, q_row0, lane, q_smem, w.qs);
+  const uint32_t q_lds = ptx::to_smem(q_smem + (lane & 15) * head_dim);
+#else
   load_wave(pm, h, q_row0, lane, w);
+#endif
 
   auto stage_tile = [&](int kb, int buf) {
     const std::size_t b = std::size_t(h) * pm.tiles + kb;
@@ -658,7 +714,11 @@ __global__ void __launch_bounds__(d_warps * 32) exact_dense_wmma(const ExactPara
     const int cur = step & 1;
     __syncthreads();
     if (pm.tiles - 2 - step >= 0) stage_tile(pm.tiles - 2 - step, cur ^ 1);
+#if defined(TELA_HIP_GFX11)
+    wave_tile_gfx11(base + cur * stage_kv, reinterpret_cast<const float2*>(smem + ss_off + cur * tile * 8), q_lds, lane, pm.pv_tau, w, false);
+#else
     wave_tile<false>(base + cur * stage_kv, reinterpret_cast<const float2*>(smem + ss_off + cur * tile * 8), lane, pm.pv_tau, w);
+#endif
   }
   tela::kernels::pdl_launch_dependents();
   store_wave(pm, h, q_row0, lane, w);
@@ -679,11 +739,21 @@ __global__ void __launch_bounds__(threads) exact_sparse_wmma(const ExactParams p
   }
 
   constexpr int stage_bytes = 2 * tile_bytes + tile * 8;
+#if defined(TELA_HIP_GFX11)
+  __shared__ __align__(128) unsigned char smem[2 * stage_bytes + tile * head_dim];
+#else
   __shared__ __align__(128) unsigned char smem[2 * stage_bytes];
+#endif
   const uint32_t base = ptx::to_smem(smem);
   const int q_row0 = q_block * tile + (tid >> 5) * 16;
   Wave w;
+#if defined(TELA_HIP_GFX11)
+  std::int8_t* q_smem = reinterpret_cast<std::int8_t*>(smem + 2 * stage_bytes) + (tid >> 5) * 16 * head_dim;
+  stage_wave_q(pm, h, q_row0, lane, q_smem, w.qs);
+  const uint32_t q_lds = ptx::to_smem(q_smem + (lane & 15) * head_dim);
+#else
   load_wave(pm, h, q_row0, lane, w);
+#endif
 
   const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
   const uint32_t v_off = tile_bytes + ptx::swizzle64(tid >> 2, tid & 3);
@@ -701,6 +771,53 @@ __global__ void __launch_bounds__(threads) exact_sparse_wmma(const ExactParams p
   const std::size_t tile_of_head = std::size_t(h) * pm.tiles + q_block, h_tiles = std::size_t(h) * pm.tiles;
   const int n_blocks = pm.key_count[tile_of_head];
   const std::uint16_t* my_keys = pm.keys + tile_of_head * pm.tiles;
+  const int words = (pm.tiles + 31) >> 5, groups = (pm.tiles + tile - 1) / tile;
+  const std::uint32_t* my_bits = pm.unrouted + tile_of_head * words;
+  const std::size_t h_groups = std::size_t(h) * (pm.padded / tile);
+  auto copy_group = [&](int g, int buf) {
+    const std::size_t g_off = std::size_t(h) * pm.padded + g * tile;
+    copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + g) * tile_bytes, pm.summary_scale + g_off, buf);
+  };
+
+#if defined(TELA_HIP_GFX11)
+  // Single unified loop over routed blocks then summary groups so wave_tile_gfx11 is emitted once (cuts VGPR spills).
+  bool in_summary = (n_blocks == 0);
+  int kb = 0, group = in_summary ? next_summary_group(my_bits, 0, groups, pm.tiles, lane) : 0, cur = 0;
+  if (!in_summary) {
+    const std::size_t b0 = h_tiles + my_keys[0];
+    copy_tile(pm.k + b0 * tile_bytes, pm.v_t + b0 * tile_bytes, pm.k_scale + b0 * tile, 0);
+  } else if (group < groups) {
+    copy_group(group, 0);
+  }
+#pragma unroll 1
+  while (!in_summary || group < groups) {
+    __syncthreads();
+    const bool was_summary = in_summary;
+    const int cur_group = group;
+    int next_group = group;
+    if (!in_summary) {
+      if (kb + 1 < n_blocks) {
+        const std::size_t bn = h_tiles + my_keys[kb + 1];
+        copy_tile(pm.k + bn * tile_bytes, pm.v_t + bn * tile_bytes, pm.k_scale + bn * tile, cur ^ 1);
+        ++kb;
+      } else {
+        in_summary = true;
+        next_group = next_summary_group(my_bits, 0, groups, pm.tiles, lane);
+        if (next_group < groups) copy_group(next_group, cur ^ 1);
+      }
+    } else {
+      next_group = next_summary_group(my_bits, group + 1, groups, pm.tiles, lane);
+      if (next_group < groups) copy_group(next_group, cur ^ 1);
+    }
+    const int sum_base = cur_group * tile;
+    const std::uint32_t bits0 = was_summary ? my_bits[2 * cur_group] : 0u;
+    const std::uint32_t bits1 = (was_summary && sum_base + 32 < pm.tiles) ? my_bits[2 * cur_group + 1] : 0u;
+    wave_tile_gfx11(base + cur * stage_bytes, pairs(cur), q_lds, lane, pm.pv_tau, w, was_summary, sum_base, pm.tiles,
+                    bits0, bits1);
+    group = next_group;
+    cur ^= 1;
+  }
+#else
   if (n_blocks > 0) {
     const std::size_t b0 = h_tiles + my_keys[0];
     copy_tile(pm.k + b0 * tile_bytes, pm.v_t + b0 * tile_bytes, pm.k_scale + b0 * tile, 0);
@@ -717,13 +834,6 @@ __global__ void __launch_bounds__(threads) exact_sparse_wmma(const ExactParams p
   }
 
   __syncthreads();
-  const int words = (pm.tiles + 31) >> 5, groups = (pm.tiles + tile - 1) / tile;
-  const std::uint32_t* my_bits = pm.unrouted + tile_of_head * words;
-  const std::size_t h_groups = std::size_t(h) * (pm.padded / tile);
-  auto copy_group = [&](int g, int buf) {
-    const std::size_t g_off = std::size_t(h) * pm.padded + g * tile;
-    copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + g) * tile_bytes, pm.summary_scale + g_off, buf);
-  };
   int group = next_summary_group(my_bits, 0, groups, pm.tiles, lane), cur = 0;
   if (group < groups) copy_group(group, 0);
 #pragma unroll 1
@@ -737,6 +847,7 @@ __global__ void __launch_bounds__(threads) exact_sparse_wmma(const ExactParams p
     group = n_group;
     cur ^= 1;
   }
+#endif
   tela::kernels::pdl_launch_dependents();
   store_wave(pm, h, q_row0, lane, w);
 }
@@ -1236,7 +1347,11 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
 #if defined(TELA_HIP) && (defined(TELA_HIP_GFX11) || defined(TELA_HIP_GFX12))
   if constexpr (!use_fp8) {  // tela-rocm
     if (dense_rows > 0) {
+#if defined(TELA_HIP_GFX11)
+      constexpr int d_warps = 8, dense_smem = 2 * (2 * tile_bytes + tile * 8) + d_warps * 16 * head_dim;
+#else
       constexpr int d_warps = 8, dense_smem = 2 * (2 * tile_bytes + tile * 8);
+#endif
       ptx::configure_smem<exact_dense_wmma<d_warps>>(dense_smem);
       exact_dense_wmma<d_warps><<<dim3(div_up(dense_rows, d_warps * 16), dims.heads), d_warps * 32, dense_smem, stream>>>(pm);
       CUDA_CHECK(cudaGetLastError());
