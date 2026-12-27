@@ -12,7 +12,11 @@
 #   * no tela / tela_w4a4 shared libraries, no codec_gazer and no tela-bench (NVML).
 
 if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
-  set(CMAKE_HIP_ARCHITECTURES gfx1201)
+  if(DEFINED ENV{TELA_HIP_ARCH} AND NOT "$ENV{TELA_HIP_ARCH}" STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES "$ENV{TELA_HIP_ARCH}")
+  else()
+    set(CMAKE_HIP_ARCHITECTURES gfx1201)
+  endif()
 endif()
 if(NOT DEFINED ROCM_PATH)
   if(DEFINED ENV{HIP_PATH})
