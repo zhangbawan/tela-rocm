@@ -270,3 +270,36 @@ All top-5 GPU kernels now run on native RDNA3 (`gfx1101`) WMMA instructions. Rem
    - Media & visual verdict (`H:\DevCache\stage5_workflow\stitched.mp4`): Seamless two-line dialogue (*"We should leave before the rain starts."* → *"Meet me outside in five minutes."*), zero jump or flicker across the frame-39 seam, consistent voice timbre, natural cup grip, and 0 defects on 1:1 crops (`f0`, `f38`, `f40`, `t=3.5s`).
 3. **Keyframe Flag Probe (`--first-frame` / `--last-frame` on `minimax-h3-ref2va-int4.safetensors`):**
    - `--dry-run` exits `0` (accepted by CLI validator; for dedicated first/last-frame interpolation quality, pair with `minimax-h3-fl2va-int4.safetensors`).
+
+---
+
+## Stage 6 — P0+P1 Stack Benchmark (`4B Plato Key`, `INT8 Video VAE`, `AnyFlow 2.0 4-Step`, `Pika 6-Step`, `FL2VA INT4`)
+
+Moved misplaced `minimax_h3_32b_pk_ridge_qwen3vl_4b.safetensors` from `loras\` to `plato_keys\`; verified `minimax-h3-fl2va-int4.safetensors` completed cleanly (`11,773,627,872` B, `1,332` tensors). All tests ran on RX 7700 XT (`gfx1101`) with `TELA_MODELS=G:\Comfy-Desktop\ComfyUI-Shared\models`.
+
+### Key Findings
+
+- **INT8 Video VAE (`minimax_h3_video_vae_int8_convrot.safetensors`):**
+  - `512×512 · 39f` decode: `5.77 s` (FP16) → **`4.41 s`** (**`1.31×`** faster, 0 visual artifacts).
+  - `512×768 · 73f` decode: `14.11 s` (FP16) → **`10.82–10.92 s`** (**`1.30×`** faster, 0 visual artifacts).
+- **4B Text Encoder + community Plato Key (`minimax_h3_32b_pk_ridge_qwen3vl_4b.safetensors`):**
+  - Loads cleanly (`2560->5120`) and cuts cold prompt encode from `19.3 s` (32B nvfp4) → **`2.62–4.52 s` (`4.3–7.4×` faster)**.
+  - **Incompatibility caught by visual/audio inspection:** The `kamahara` key's metadata declares `tap_layer: 28` (of 36) + `sink_out`, whereas `tela`'s `qwen3vl.cpp` always feeds the final layer (`36`). Result: T1 silent (`-45.2 dB`), T2/T3 garbled speech and slight left-eyebrow doubling. Keep `qwen3vl_32b_minimax_h3_nvfp4_awq_2.safetensors` until `tap_layer` support is added or a native final-layer 4B key is calibrated via `tools/calibrate_plato_key.py`.
+- **`:branch` LoRA overhead on 12 GB VRAM:**
+  - Attaching `1.87–2.65 GiB` BF16 LoRA pushes 12–18 DiT blocks to ring streaming (`cuda_graph=OFF`), adding only **`~5–6%` per-step DiT time** (`18.4 s/step` bare → `19.4 s/step` Pika / `19.7 s/step` AnyFlow2 Ref2VA).
+
+### Clean 32B `512×768 · 73f` (3.04 s AV) Comparison Table
+
+| Test | Stack (`dit=w4a8`, `text=nvfp4`, `--spark on`) | Steps | Residency | `enc` | `dit` | `vae` | `total` | Audio (`mean/max`) | Verdict |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | --- | --- |
+| Stage 5 base | Ref2VA white-model + bare + FP16 VAE | 6 | 50/50 | 26.27 s | 110.46 s | 14.11 s | 160.85 s | `-21.1 / -3.2 dB` | Clear speech, slight hand blur |
+| **T2B** | Ref2VA white-model + **AnyFlow2 4-step** + INT8 VAE | **4** | 32/50 (`18` stream) | 6.59 s *(hit)* | **78.97 s** | **10.92 s** | **109.16 s** | `-22.2 / -2.7 dB` | **Best Ref2VA:** sharpest 5-finger wave, clear verbatim English, 0 face crop defects |
+| **T3B** | Ref2VA white-model + **Pika 6-step** + INT8 VAE | 6 | 36/50 (`14` stream) | 6.59 s *(hit)* | 116.24 s | 10.91 s | 147.33 s | `-22.6 / -3.9 dB` | Clean verbatim English, 0 face crop defects, slightly softer wave hand |
+| **T4A** | **FL2VA 首尾帧** + **AnyFlow2 T2VA 4-step** + INT8 VAE | **4** | 34/50 (`16` stream) | 18.11 s *(cold)* | **`49.96 s`** | **10.86 s** | **`103.19 s`** *(~85 s warm)* | `-16.3 / -0.0 dB` | **Best FL2VA:** seamless keyframe transition, audio-trained, 0 defects on `f0`/`f36`/`f72` |
+| **T4B** | **FL2VA 首尾帧** + **LightX2V 8-step** + INT8 VAE | 8 | 38/50 (`12` stream) | 0.40 s *(hit)* | 98.07 s | 10.91 s | 129.32 s | `-17.8 / -0.2 dB` | Clean transition & 0 crop defects; `1.96×` slower DiT than T4A; warns video-only LoRA |
+
+### Recommended Daily Local Short-Drama Recipes (RX 7700 XT 12 GB)
+
+- **White-model / reference-video motion shot:** `minimax-h3-ref2va-int4.safetensors` + `anyflow2_h3_ref2va_33b_4step_bf16.safetensors:1.0:branch` (`--sampler euler --steps 4 --cfg 1.0 --shift 12/3 --spark on --quant vae-video-dec=int8`).
+- **First/last-frame transition shot:** `minimax-h3-fl2va-int4.safetensors` + `anyflow2_h3_t2va_33b_4step_bf16.safetensors:1.0:branch` (`--sampler euler --steps 4 --cfg 1.0 --shift 12/3 --spark on --quant vae-video-dec=int8`).
+- **Multi-segment stitching:** append `--decode=off -o segN.safetensors` and `--extend segN-1.safetensors:39 --frames 90`, then decode once via `tela decode seg1.safetensors seg2.safetensors ... -o out.mp4` with `--quant vae-video-dec=int8`.
