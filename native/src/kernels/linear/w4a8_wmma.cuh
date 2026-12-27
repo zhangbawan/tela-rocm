@@ -141,14 +141,25 @@ __device__ __forceinline__ void run_mainloop(std::uint8_t* smem, const Args& a, 
   // permutation, so each WMMA sums the same products, 16 times larger.
   auto store = [&](int kt, int buf) {
     std::int8_t* ad = as + buf * k_a_bytes + a_row * k_ld + a_chunk * 16;
+    std::int8_t* bd = bs + buf * k_b_bytes + b_row * k_ld + b_half * 32;
+#if defined(TELA_HIP_GFX11)
+    *reinterpret_cast<v4u*>(ad) = v4u{__builtin_amdgcn_perm(st.a.y, st.a.x, 0x06040200u),
+                                      __builtin_amdgcn_perm(st.a.y, st.a.x, 0x07050301u),
+                                      __builtin_amdgcn_perm(st.a.w, st.a.z, 0x06040200u),
+                                      __builtin_amdgcn_perm(st.a.w, st.a.z, 0x07050301u)};
+    *reinterpret_cast<v4u*>(bd) = v4u{(st.b[0] << 4) & 0xf0f0f0f0u, st.b[0] & 0xf0f0f0f0u,
+                                      (st.b[1] << 4) & 0xf0f0f0f0u, st.b[1] & 0xf0f0f0f0u};
+    *reinterpret_cast<v4u*>(bd + 16) = v4u{(st.b[2] << 4) & 0xf0f0f0f0u, st.b[2] & 0xf0f0f0f0u,
+                                           (st.b[3] << 4) & 0xf0f0f0f0u, st.b[3] & 0xf0f0f0f0u};
+#else
     *reinterpret_cast<v2u*>(ad) = v2u{__builtin_amdgcn_perm(st.a.y, st.a.x, 0x06040200u),
                                       __builtin_amdgcn_perm(st.a.y, st.a.x, 0x07050301u)};
     *reinterpret_cast<v2u*>(ad + 8) = v2u{__builtin_amdgcn_perm(st.a.w, st.a.z, 0x06040200u),
                                           __builtin_amdgcn_perm(st.a.w, st.a.z, 0x07050301u)};
-    std::int8_t* bd = bs + buf * k_b_bytes + b_row * k_ld + b_half * 32;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
       *reinterpret_cast<v2u*>(bd + 8 * i) = v2u{(st.b[i] << 4) & 0xf0f0f0f0u, st.b[i] & 0xf0f0f0f0u};
+#endif
     if (kt % steps_per_group == 0 && (sa_thread || sb_thread)) {
       const int slot = (kt / steps_per_group) & 1;  // free: its last reader finished before the previous barrier
       s_dst[slot * s_slot_stride] = __ushort_as_half(st.s);
@@ -181,15 +192,19 @@ __device__ __forceinline__ void run_mainloop(std::uint8_t* smem, const Args& a, 
     const std::int8_t* bt = bs + buf * k_b_bytes + lrow * k_ld;
 #pragma unroll
     for (int s = 0; s < k_step / 16; ++s) {
-      tela_hip::wmma::v4i fa[2], fb[4];
+      tela_hip::wmma::v4i fa[2], fb[2];
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi) fa[mi] = tela_hip::wmma::lds_v4i(at + mi * 16 * k_ld + s * 16);
+      fb[0] = tela_hip::wmma::lds_v4i(bt + tile_row<Dual>(wn, 0) * k_ld + s * 16);
 #pragma unroll
-      for (int ni = 0; ni < 4; ++ni) fb[ni] = tela_hip::wmma::lds_v4i(bt + tile_row<Dual>(wn, ni) * k_ld + s * 16);
+      for (int ni = 0; ni < 4; ++ni) {
+        if (ni + 1 < 4) fb[(ni + 1) & 1] = tela_hip::wmma::lds_v4i(bt + tile_row<Dual>(wn, ni + 1) * k_ld + s * 16);
 #pragma unroll
-      for (int ni = 0; ni < 4; ++ni)
-#pragma unroll
-        for (int mi = 0; mi < 2; ++mi) d[mi][ni] = tela_hip::wmma::mma_s8(fa[mi], fb[ni], d[mi][ni]);
+        for (int mi = 0; mi < 2; ++mi) d[mi][ni] = tela_hip::wmma::mma_s8(fa[mi], fb[ni & 1], d[mi][ni]);
+      }
+#if defined(TELA_HIP_DEV_GFX11)
+      __builtin_amdgcn_sched_barrier(0);
+#endif
     }
 #else
     const std::int8_t* at = as + buf * k_a_bytes + (wm * 32 + lrow) * k_ld + lk;
@@ -412,11 +427,7 @@ __device__ __forceinline__ void quantize_epilogue(std::uint8_t* smem, const Args
 // 8 waves per SIMD (two 16-wave CTAs per WGP) caps VGPRs at 192. The swiglu_quant kernel would take 251, holding the
 // first pass's SwiGLU half across the second main loop, and run one CTA per WGP; its few spills sit outside the loop.
 template <Epi E, int Group, bool HasBias, bool EmitAct>
-#if defined(TELA_HIP_GFX11)
-__global__ void __launch_bounds__(k_threads) __attribute__((amdgpu_waves_per_eu(E == Epi::swiglu_quant ? 4 : 8))) gemm_kernel(Args a) {
-#else
 __global__ void __launch_bounds__(k_threads) __attribute__((amdgpu_waves_per_eu(8))) gemm_kernel(Args a) {
-#endif
   extern __shared__ __align__(16) std::uint8_t smem[];
   constexpr bool dual = E == Epi::swiglu || E == Epi::swiglu_quant;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -430,6 +441,52 @@ __global__ void __launch_bounds__(k_threads) __attribute__((amdgpu_waves_per_eu(
     int tm = 0, tg = 0;
     map_cta(blockIdx.x, m_tiles, n_half / 256, a.n_serpentine, tm, tg);
     const int bm = tm * kBM, bn_grp = tg * 256;
+#if defined(TELA_HIP_GFX11)
+    std::uint32_t half0_pk[2][2][4];
+#pragma unroll 1
+    for (int pass = 0; pass < 2; ++pass) {
+      v8f acc[2][4];
+      run_mainloop<true, Group>(smem, a, bm, bn_grp + pass * 128, acc);
+      add_low_rank<true>(a, bm, bn_grp + pass * 128, acc);
+      if (pass == 0) {
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+          for (int c = 0; c < 2; ++c)
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+              const __nv_bfloat162 pk = __floats2bfloat162_rn(
+                  swiglu(acc[mi][c][2 * p], acc[mi][c + 2][2 * p]),
+                  swiglu(acc[mi][c][2 * p + 1], acc[mi][c + 2][2 * p + 1]));
+              __builtin_memcpy(&half0_pk[mi][c][p], &pk, sizeof(pk));
+            }
+        continue;
+      }
+      // Stream pass-1 SwiGLU straight to s1 while unpacking packed half0 to s0.
+      auto* s0 = reinterpret_cast<__nv_bfloat16*>(smem + kSwiGLU256StageBytes);
+      auto* s1 = reinterpret_cast<__nv_bfloat16*>(smem);
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const int col = wn * 32 + c * 16 + lrow;
+          const int col_lo = col & 7;
+#pragma unroll
+          for (int p = 0; p < 4; ++p) {
+            __nv_bfloat162 h0;
+            __builtin_memcpy((void*)&h0, &half0_pk[mi][c][p], sizeof(h0));
+            const int r0 = wm * 32 + mi * 16 + tela_hip::wmma::d_row(lane, 2 * p);
+            const int r1 = wm * 32 + mi * 16 + tela_hip::wmma::d_row(lane, 2 * p + 1);
+            s0[swz_bf16_128(r0, col) + col_lo] = __low2bfloat16(h0);
+            s0[swz_bf16_128(r1, col) + col_lo] = __high2bfloat16(h0);
+            s1[swz_bf16_128(r0, col) + col_lo] =
+                __float2bfloat16_rn(swiglu(acc[mi][c][2 * p], acc[mi][c + 2][2 * p]));
+            s1[swz_bf16_128(r1, col) + col_lo] =
+                __float2bfloat16_rn(swiglu(acc[mi][c][2 * p + 1], acc[mi][c + 2][2 * p + 1]));
+          }
+        }
+    }
+#else
     __nv_bfloat16 half0[2][2][8];
 #pragma unroll 1
     for (int pass = 0; pass < 2; ++pass) {
@@ -457,6 +514,7 @@ __global__ void __launch_bounds__(k_threads) __attribute__((amdgpu_waves_per_eu(
             s1[swz_bf16_128(r, col) + (col & 7)] = half1[mi][c][v];
           }
     }
+#endif
     __syncthreads();
     quantize_epilogue<EmitAct>(smem, a, bm, bn_grp);
     return;
