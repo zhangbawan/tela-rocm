@@ -29,7 +29,11 @@ enum class Epi : std::uint8_t { plain, gate, swiglu, swiglu_quant };
 
 constexpr int k_threads = 512;  // 16 waves: 4 (m) x 4 (n), 32 rows x 64 B rows each
 constexpr int k_step = 64;      // K per main-loop step
-constexpr int k_ld = k_step + 8;  // 72-byte LDS rows: 8-byte aligned, spread banks
+#if defined(TELA_HIP_GFX11)
+constexpr int k_ld = k_step + 16;  // 80-byte LDS rows: 16-byte aligned for ds_load_b128, spread banks
+#else
+constexpr int k_ld = k_step + 8;   // 72-byte LDS rows: 8-byte aligned, spread banks
+#endif
 constexpr int k_max_low_rank = 1 + k_max_swiglu_branches;
 
 // smem layout: two stages of A (128 x 64) and unpacked B (256 x 64) int8, then two group-scale slots.
@@ -95,7 +99,7 @@ __device__ __forceinline__ void run_mainloop(std::uint8_t* smem, const Args& a, 
   constexpr int steps_per_group = Group / k_step;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int wm = warp >> 2, wn = warp & 3;
-  const int lrow = lane & 15, lk = (lane >> 4) * 8;
+  const int lrow = lane & 15, h1 = lane >> 4, lk = h1 * 8;
   const int n_half = a.N >> 1, steps = a.K / k_step;
   std::int8_t* const as = reinterpret_cast<std::int8_t*>(smem);
   std::int8_t* const bs = as + 2 * k_a_bytes;
@@ -172,6 +176,22 @@ __device__ __forceinline__ void run_mainloop(std::uint8_t* smem, const Args& a, 
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) d[mi][ni] = v8i{0, 0, 0, 0, 0, 0, 0, 0};
     }
+#if defined(TELA_HIP_GFX11)
+    const std::int8_t* at = as + buf * k_a_bytes + (wm * 32 + lrow) * k_ld;
+    const std::int8_t* bt = bs + buf * k_b_bytes + lrow * k_ld;
+#pragma unroll
+    for (int s = 0; s < k_step / 16; ++s) {
+      tela_hip::wmma::v4i fa[2], fb[4];
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) fa[mi] = tela_hip::wmma::lds_v4i(at + mi * 16 * k_ld + s * 16);
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) fb[ni] = tela_hip::wmma::lds_v4i(bt + tile_row<Dual>(wn, ni) * k_ld + s * 16);
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) d[mi][ni] = tela_hip::wmma::mma_s8(fa[mi], fb[ni], d[mi][ni]);
+    }
+#else
     const std::int8_t* at = as + buf * k_a_bytes + (wm * 32 + lrow) * k_ld + lk;
     const std::int8_t* bt = bs + buf * k_b_bytes + lrow * k_ld + lk;
 #pragma unroll
@@ -186,13 +206,20 @@ __device__ __forceinline__ void run_mainloop(std::uint8_t* smem, const Args& a, 
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi) d[mi][ni] = tela_hip::wmma::mma_s8(fa[mi], fb[ni], d[mi][ni]);
     }
+#endif
     if (kt % steps_per_group == steps_per_group - 1) {
       const int slot = (kt / steps_per_group) & 1;
       __half2 sx[2][4];
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi) {
+#if defined(TELA_HIP_GFX11)
+        const __half* sax = sa + slot * kBM + wm * 32 + mi * 16;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) sx[mi][p] = __halves2half2(sax[4 * p + h1], sax[4 * p + 2 + h1]);
+#else
         const uint4 v = *reinterpret_cast<const uint4*>(sa + slot * kBM + wm * 32 + mi * 16 + lk);
         __builtin_memcpy(&sx[mi][0], &v, sizeof v);
+#endif
       }
 #pragma unroll
       for (int ni = 0; ni < 4; ++ni) {
@@ -246,6 +273,29 @@ __device__ __forceinline__ void add_low_rank(const Args& a, int bm, int bn, v8f 
       u_row[ni] = lr.up + std::size_t(u_ok[ni] ? map_n_row<Dual>(bn, n_half, r) : 0) * lr.rank;
     }
     for (int k0 = 0; k0 < lr.rank; k0 += 16) {
+#if defined(TELA_HIP_GFX11)
+      tela_hip::wmma::v16bf fa[2], fb[4];
+      const bool ok0 = k0 < lr.rank, ok1 = k0 + 8 < lr.rank;
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        const uint4 v0 = (t_ok[mi] && ok0) ? __ldg(reinterpret_cast<const uint4*>(t_row[mi] + k0)) : make_uint4(0, 0, 0, 0);
+        const uint4 v1 = (t_ok[mi] && ok1) ? __ldg(reinterpret_cast<const uint4*>(t_row[mi] + k0 + 8)) : make_uint4(0, 0, 0, 0);
+        const uint4 pair[2] = {v0, v1};
+        __builtin_memcpy(&fa[mi], pair, sizeof pair);
+      }
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const uint4 v0 = (u_ok[ni] && ok0) ? __ldg(reinterpret_cast<const uint4*>(u_row[ni] + k0)) : make_uint4(0, 0, 0, 0);
+        const uint4 v1 = (u_ok[ni] && ok1) ? __ldg(reinterpret_cast<const uint4*>(u_row[ni] + k0 + 8)) : make_uint4(0, 0, 0, 0);
+        const uint4 pair[2] = {v0, v1};
+        __builtin_memcpy(&fb[ni], pair, sizeof pair);
+      }
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+          acc[mi][ni] = tela_hip::wmma::mma_bf16(fa[mi], fb[ni], acc[mi][ni]);
+#else
       const int k = k0 + lk;  // rank % 8 == 0: a lane's 8 entries are all in or all out
       v8bf fa[2], fb[4];
 #pragma unroll
@@ -263,6 +313,7 @@ __device__ __forceinline__ void add_low_rank(const Args& a, int bm, int bn, v8f 
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni)
           acc[mi][ni] = tela_hip::wmma::mma_bf16(fa[mi], fb[ni], acc[mi][ni]);
+#endif
     }
   }
 }
@@ -319,6 +370,22 @@ __device__ __forceinline__ void quantize_epilogue(std::uint8_t* smem, const Args
 
   const int mt = warp & 7, nt = warp >> 3;
   const int x_row = mt * 16 + lrow;
+#if defined(TELA_HIP_GFX11)
+  const __nv_bfloat16* l_row = a.fc2_lora_down + std::size_t(nt * 16 + lrow) * n_half + bn_grp;
+  v8f t = {};
+#pragma unroll 4
+  for (int k0 = 0; k0 < 256; k0 += 16) {
+    const __nv_bfloat16* sx = k0 < 128 ? s0 : s1;
+    tela_hip::wmma::v16bf fx, fl;
+    const uint4 xv[2] = {*reinterpret_cast<const uint4*>(sx + swz_bf16_128(x_row, (k0 & 127))),
+                         *reinterpret_cast<const uint4*>(sx + swz_bf16_128(x_row, (k0 & 127) + 8))};
+    const uint4 lv[2] = {__ldg(reinterpret_cast<const uint4*>(l_row + k0)),
+                         __ldg(reinterpret_cast<const uint4*>(l_row + k0 + 8))};
+    __builtin_memcpy(&fx, xv, sizeof xv);
+    __builtin_memcpy(&fl, lv, sizeof lv);
+    t = tela_hip::wmma::mma_bf16(fx, fl, t);
+  }
+#else
   const __nv_bfloat16* l_row = a.fc2_lora_down + std::size_t(nt * 16 + lrow) * n_half + bn_grp + lk;
   v8f t = {};
 #pragma unroll 4
@@ -331,12 +398,13 @@ __device__ __forceinline__ void quantize_epilogue(std::uint8_t* smem, const Args
     __builtin_memcpy(&fl, &lv, sizeof lv);
     t = tela_hip::wmma::mma_bf16(fx, fl, t);
   }
+#endif
   // One rows x 32 slice per column group, in the layout of epilogue_lora_down_r32: each element is written once
   // and reduce_lora_t_r32 sums the slices in a fixed order.
   float* part = a.fc2_lora_t_f32 + std::size_t(bn_grp >> 8) * std::size_t(a.M) * k_rank + nt * 16 + lrow;
 #pragma unroll
   for (int v = 0; v < 8; ++v) {
-    const int r = bm + mt * 16 + lk + v;
+    const int r = bm + mt * 16 + tela_hip::wmma::d_row(lane, v);
     if (r < a.M) part[std::size_t(r) * k_rank] = t[v];
   }
 }
@@ -344,7 +412,11 @@ __device__ __forceinline__ void quantize_epilogue(std::uint8_t* smem, const Args
 // 8 waves per SIMD (two 16-wave CTAs per WGP) caps VGPRs at 192. The swiglu_quant kernel would take 251, holding the
 // first pass's SwiGLU half across the second main loop, and run one CTA per WGP; its few spills sit outside the loop.
 template <Epi E, int Group, bool HasBias, bool EmitAct>
+#if defined(TELA_HIP_GFX11)
+__global__ void __launch_bounds__(k_threads) __attribute__((amdgpu_waves_per_eu(E == Epi::swiglu_quant ? 4 : 8))) gemm_kernel(Args a) {
+#else
 __global__ void __launch_bounds__(k_threads) __attribute__((amdgpu_waves_per_eu(8))) gemm_kernel(Args a) {
+#endif
   extern __shared__ __align__(16) std::uint8_t smem[];
   constexpr bool dual = E == Epi::swiglu || E == Epi::swiglu_quant;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -380,7 +452,7 @@ __global__ void __launch_bounds__(k_threads) __attribute__((amdgpu_waves_per_eu(
         for (int c = 0; c < 2; ++c)
 #pragma unroll
           for (int v = 0; v < 8; ++v) {
-            const int r = wm * 32 + mi * 16 + lk + v, col = wn * 32 + c * 16 + lrow;
+            const int r = wm * 32 + mi * 16 + tela_hip::wmma::d_row(lane, v), col = wn * 32 + c * 16 + lrow;
             s0[swz_bf16_128(r, col) + (col & 7)] = half0[mi][c][v];
             s1[swz_bf16_128(r, col) + (col & 7)] = half1[mi][c][v];
           }
@@ -408,7 +480,7 @@ __global__ void __launch_bounds__(k_threads) __attribute__((amdgpu_waves_per_eu(
         for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
           for (int v = 0; v < 8; ++v) {
-            const int r = bm + wm * 32 + mi * 16 + lk + v;
+            const int r = bm + wm * 32 + mi * 16 + tela_hip::wmma::d_row(lane, v);
             if (r < a.M) a.y[std::size_t(r) * n_half + col] = out[mi][c][v];
           }
       }
@@ -422,7 +494,7 @@ __global__ void __launch_bounds__(k_threads) __attribute__((amdgpu_waves_per_eu(
         for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
           for (int v = 0; v < 8; ++v) {
-            const int r = bm + wm * 32 + mi * 16 + lk + v;
+            const int r = bm + wm * 32 + mi * 16 + tela_hip::wmma::d_row(lane, v);
             if (r >= a.M) continue;
             const __nv_bfloat16 yv = __float2bfloat16_rn(acc[mi][ni][v] + b);
             if constexpr (E == Epi::plain) {
