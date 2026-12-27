@@ -441,16 +441,26 @@ namespace wm = tela_hip::wmma;
 __device__ __forceinline__ int chunk_key(int r) { return 8 * ((r >> 1) & 1) + 2 * (r >> 2) + (r & 1); }
 
 struct Wave {
+#if defined(TELA_HIP_GFX11)
+  wm::v4i q[head_dim / 16];  // half-wave-replicated B fragments of this wave's queries
+#else
   wm::v2i q[head_dim / 16];  // B fragments of this wave's queries, one per 16-byte d step
+#endif
   float qs, m = k_neg, c = k_neg, l = 0.f;
-  float o[head_dim / 16][8] = {};  // O^T: d = 16 dt + 8 (lane / 16) + v
+  float o[head_dim / 16][8] = {};  // O^T: d = 16 dt + d_row(lane, v)
 };
 
 __device__ __forceinline__ void load_wave(const ExactParams& pm, int h, int q_row0, int lane, Wave& w) {
   const int r = min(q_row0 + (lane & 15), pm.rows - 1);
+#if defined(TELA_HIP_GFX11)
+  const std::int8_t* src = pm.q + (std::size_t(h) * pm.rows + r) * head_dim;
+#pragma unroll
+  for (int ds = 0; ds < head_dim / 16; ++ds) w.q[ds] = *reinterpret_cast<const wm::v4i*>(src + 16 * ds);
+#else
   const std::int8_t* src = pm.q + (std::size_t(h) * pm.rows + r) * head_dim + 8 * (lane >> 4);
 #pragma unroll
   for (int ds = 0; ds < head_dim / 16; ++ds) w.q[ds] = *reinterpret_cast<const wm::v2i*>(src + 16 * ds);
+#endif
   w.qs = pm.q_scale[std::size_t(h) * pm.rows + r] * k_scale_log2;
 }
 
@@ -458,13 +468,29 @@ __device__ __forceinline__ void load_wave(const ExactParams& pm, int h, int q_ro
 template <bool is_guarded>
 __device__ __forceinline__ void wave_tile(uint32_t kt, const float2* pairs, int lane, float pv_tau, Wave& w, int base = 0,
                                           int tiles = 0, std::uint32_t bits0 = 0, std::uint32_t bits1 = 0) {
-  const int half = 8 * (lane >> 4), row = lane & 15;
+  const int h1 = lane >> 4, half = 8 * h1, row = lane & 15;
   float t[tile / 16][8];
   float bmax = w.m - 20.f;
   bool has = !is_guarded;
 #pragma unroll
   for (int kb = 0; kb < tile / 16; ++kb) {
     wm::v8i s = {};
+#if defined(TELA_HIP_GFX11)
+#pragma unroll
+    for (int ds = 0; ds < head_dim / 16; ++ds)
+      s = wm::mma_s8(wm::lds_v4i(kt + ptx::swizzle_xor8(16 * kb + chunk_key(row), ds, k_row)), w.q[ds], s);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const int c = 16 * kb + chunk_key(2 * v + h1);
+      float2 k2 = pairs[c];
+      if constexpr (is_guarded) {
+        const int local = key_of(c);
+        const bool is_live = (base + local) < tiles && ((local < 32 ? bits0 : bits1) & (1u << (local & 31)));
+        k2 = is_live ? k2 : make_float2(0.f, k_neg);
+      }
+      t[kb][v] = fmaf(__int2float_rn(s[v]), w.qs * k2.x, k2.y);
+    }
+#else
 #pragma unroll
     for (int ds = 0; ds < head_dim / 16; ++ds)
       s = wm::mma_s8(wm::lds_v2i(kt + ptx::swizzle_xor8(16 * kb + chunk_key(row), ds, k_row) + half), w.q[ds], s);
@@ -481,6 +507,7 @@ __device__ __forceinline__ void wave_tile(uint32_t kt, const float2* pairs, int 
       t[kb][v] = fmaf(__int2float_rn(s[v]), w.qs * k2.x, k2.y);
       t[kb][v + 1] = fmaf(__int2float_rn(s[v + 1]), w.qs * k2.z, k2.w);
     }
+#endif
   }
 #pragma unroll
   for (int kb = 0; kb < tile / 16; ++kb)
@@ -504,6 +531,32 @@ __device__ __forceinline__ void wave_tile(uint32_t kt, const float2* pairs, int 
   w.c = bmax;
   w.m = fmaxf(w.m, bmax);
   const float ref = is_guarded && !has ? -3.0e38f : 7.99435344f - bmax;
+#if defined(TELA_HIP_GFX11)
+  wm::v4i p[tile / 16];
+  unsigned li = 0u;
+#pragma unroll
+  for (int kb = 0; kb < tile / 16; ++kb) {
+    float e[8];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) e[v] = ptx::ex2(t[kb][v] + ref);
+    const int own0 = int(ptx::pack_u8(e[0], e[1], e[2], e[3]));
+    const int own1 = int(ptx::pack_u8(e[4], e[5], e[6], e[7]));
+    p[kb] = wm::pack_v4i_from_even_odd(own0, own1, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) li = __dp4a(unsigned(p[kb][j]), 0x01010101u, li);
+  }
+  w.l = fmaf(w.l, alpha, __int2float_rn(std::int32_t(li)));
+
+  const uint32_t vt = kt + tile_bytes;
+#pragma unroll
+  for (int dt = 0; dt < head_dim / 16; ++dt) {
+    wm::v8i acc = {};
+#pragma unroll
+    for (int kb = 0; kb < tile / 16; ++kb) acc = wm::mma_s8u8(wm::lds_v4i(vt + ptx::swizzle64(16 * dt + row, kb)), p[kb], acc);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) w.o[dt][v] = fmaf(w.o[dt][v], alpha, __int2float_rn(acc[v]));
+  }
+#else
   wm::v2i p[tile / 16];
   unsigned own = 0u;
 #pragma unroll
@@ -528,13 +581,25 @@ __device__ __forceinline__ void wave_tile(uint32_t kt, const float2* pairs, int 
 #pragma unroll
     for (int v = 0; v < 8; ++v) w.o[dt][v] = fmaf(w.o[dt][v], alpha, __int2float_rn(acc[v]));
   }
+#endif
 }
 
 __device__ __forceinline__ void store_wave(const ExactParams& pm, int h, int q_row0, int lane, const Wave& w) {
-  const int r = q_row0 + (lane & 15), half = 8 * (lane >> 4);
+  const int r = q_row0 + (lane & 15), h1 = lane >> 4, half = 8 * h1;
   const int e = r < pm.rows ? map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
   if (e >= pm.queries) return;
   const float inv = 1.0f / fmaxf(w.l, 1e-30f);
+#if defined(TELA_HIP_GFX11)
+  __nv_bfloat16* dst = pm.out + (std::size_t(e) * pm.out_heads + h) * head_dim;
+  const float* vs = pm.v_scale + h * head_dim;
+#pragma unroll
+  for (int dt = 0; dt < head_dim / 16; ++dt)
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const int d = 16 * dt + 2 * v + h1;
+      dst[d] = __float2bfloat16_rn(w.o[dt][v] * inv * vs[d]);
+    }
+#else
   __nv_bfloat16* dst = pm.out + (std::size_t(e) * pm.out_heads + h) * head_dim + half;
   const float* vs = pm.v_scale + h * head_dim + half;
 #pragma unroll
@@ -548,6 +613,7 @@ __device__ __forceinline__ void store_wave(const ExactParams& pm, int h, int q_r
     }
     *reinterpret_cast<uint4*>(dst + 16 * dt) = packed;
   }
+#endif
 }
 
 template <int d_warps>
@@ -1167,7 +1233,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
     }
   }
   const int dense_rows = dims.rows - dims.sink_first * tile;
-#if defined(TELA_HIP) && defined(TELA_HIP_GFX12)
+#if defined(TELA_HIP) && (defined(TELA_HIP_GFX11) || defined(TELA_HIP_GFX12))
   if constexpr (!use_fp8) {  // tela-rocm
     if (dense_rows > 0) {
       constexpr int d_warps = 8, dense_smem = 2 * (2 * tile_bytes + tile * 8);
