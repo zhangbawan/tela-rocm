@@ -1117,11 +1117,13 @@ __device__ __forceinline__ uint2 pack_f16x4(float a, float b, float c, float d) 
 // v_wmma_i32_16x16x16_iu8. LDS is double-buffered: the global loads of step k+1 are in flight during the WMMAs of
 // step k and land in the other buffer, so each K step needs one barrier. The epilogue stages each wave's bf16
 // results in the freed LDS and writes them as 16-byte row chunks.
-constexpr int i8_threads = 256, i8_wrows = 64;  // 64 rows per wave
-constexpr int i8_bm = 2 * i8_wrows, i8_brows = 256, i8_bk = 64;
 #if defined(TELA_HIP_GFX11)
+constexpr int i8_threads = 512, i8_wrows = 32;  // 16 waves (4 x 4), 32 rows x 64 cols each: cuts acc 128 -> 64 VGPRs
+constexpr int i8_bm = 4 * i8_wrows, i8_brows = 256, i8_bk = 64;
 constexpr int i8_ld = i8_bk + 16;  // 80-byte LDS rows: 16-byte aligned for ds_load_b128, spread banks
 #else
+constexpr int i8_threads = 256, i8_wrows = 64;  // 64 rows per wave
+constexpr int i8_bm = 2 * i8_wrows, i8_brows = 256, i8_bk = 64;
 constexpr int i8_ld = i8_bk + 8;   // 72-byte LDS rows: 8-byte aligned, spread banks
 #endif
 
@@ -1322,6 +1324,53 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
     }
 #pragma unroll
     for (int mi = 0; mi < mi_n; ++mi) {
+#if defined(TELA_HIP_GFX11)
+#pragma unroll
+      for (int wh = 0; wh < 2; ++wh) {
+        if ((wm >> 1) == wh) {
+#pragma unroll
+          for (int ni = 0; ni < ns; ++ni)
+#pragma unroll
+            for (int v = 0; v < 8; ++v)
+              f32[((wm & 1) * 16 + tela_hip::wmma::d_row(lane, v)) * f_ld + wn * wcols + ni * 16 + lrow] =
+                  __fadd_rn(__fmul_rn(__fmul_rn(float(acc[0][mi][ni][v]), xs[mi][v]), ws[ni]), bias[ni]);
+        }
+        lds_barrier();
+#pragma unroll
+        for (int step = 0; step < 2; ++step) {
+          const int r_loc = warp + step * 16;
+          const int r = row0 + (wh * 2 + (r_loc >> 4)) * i8_wrows + mi * 16 + (r_loc & 15);
+          if (r >= p.m) continue;
+          const float4 a4 = *reinterpret_cast<const float4*>(f32 + r_loc * f_ld + j);
+          const float4 b4 = *reinterpret_cast<const float4*>(f32 + r_loc * f_ld + 128 + j);
+          __half* const dst = p.y_f16 + std::size_t(r) * p.n + col0;
+          if (!is_qk) {
+            *reinterpret_cast<uint2*>(dst + j) = pack_f16x4(a4.x, a4.y, a4.z, a4.w);
+            *reinterpret_cast<uint2*>(dst + 128 + j) = pack_f16x4(b4.x, b4.y, b4.z, b4.w);
+            continue;
+          }
+          float ss = fmaf(a4.x, a4.x, fmaf(a4.y, a4.y, fmaf(a4.z, a4.z, fmaf(a4.w, a4.w,
+                     fmaf(b4.x, b4.x, fmaf(b4.y, b4.y, fmaf(b4.z, b4.z, b4.w * b4.w)))))));
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(all_lanes, ss, off);
+          const float inv = rsqrtf(ss * (1.0f / 256.0f) + rope.eps) * q_mul;
+          const float x0 = a4.x * inv * nw[0], x1 = a4.y * inv * nw[1];
+          const float x2 = a4.z * inv * nw[2], x3 = a4.w * inv * nw[3];
+          const float y0 = b4.x * inv * nw[4], y1 = b4.y * inv * nw[5];
+          const float y2 = b4.z * inv * nw[6], y3 = b4.w * inv * nw[7];
+          const std::size_t roff = std::size_t(r) * 128 + j;
+          const float4 cs = __ldg(reinterpret_cast<const float4*>(rope.cos_tbl + roff));
+          const float4 sn = __ldg(reinterpret_cast<const float4*>(rope.sin_tbl + roff));
+          *reinterpret_cast<uint2*>(dst + j) =
+              pack_f16x4(fmaf(x0, cs.x, -y0 * sn.x), fmaf(x1, cs.y, -y1 * sn.y),
+                         fmaf(x2, cs.z, -y2 * sn.z), fmaf(x3, cs.w, -y3 * sn.w));
+          *reinterpret_cast<uint2*>(dst + 128 + j) =
+              pack_f16x4(fmaf(y0, cs.x, x0 * sn.x), fmaf(y1, cs.y, x1 * sn.y),
+                         fmaf(y2, cs.z, x2 * sn.z), fmaf(y3, cs.w, x3 * sn.w));
+        }
+        if (wh == 0 || mi + 1 < mi_n) lds_barrier();
+      }
+#else
 #pragma unroll
       for (int ni = 0; ni < ns; ++ni)
 #pragma unroll
@@ -1362,6 +1411,7 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
                        fmaf(y2, cs.z, x2 * sn.z), fmaf(y3, cs.w, x3 * sn.w));
       }
       if (mi + 1 < mi_n) lds_barrier();  // the next slice overwrites the rows
+#endif
     }
     return;
   }
