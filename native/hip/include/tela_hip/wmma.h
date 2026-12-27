@@ -25,7 +25,7 @@ typedef _Float16 v16h __attribute__((ext_vector_type(16)));
 
 // Row index within a 16x16 WMMA accumulator tile for lane l and element v (0..7).
 __device__ __forceinline__ int d_row(int lane, int v) {
-#if defined(__gfx11__)
+#if defined(TELA_HIP_GFX11)
   return 2 * v + (lane >> 4);
 #else
   return 8 * (lane >> 4) + v;
@@ -47,7 +47,70 @@ __device__ __forceinline__ v4i lds_v4i_u8(const void* p) {
   return v4i{lo[0], lo[1], hi[0], hi[1]};
 }
 
-#if defined(__gfx12__)
+#if defined(TELA_HIP_GFX11)
+// Native RDNA3 (gfx11, wave32) half-wave-replicated WMMA wrappers.
+// Guarded by TELA_HIP_GFX11 so host-pass parsing sees the signatures; builtins run only on TELA_HIP_DEV_GFX11 device pass.
+__device__ __forceinline__ v8i mma_s8(v4i a, v4i b, v8i c) {
+#if defined(TELA_HIP_DEV_GFX11)
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+#else
+  (void)a; (void)b; return c;
+#endif
+}
+
+__device__ __forceinline__ v8i mma_s8u8(v4i a, v4i b, v8i c) {
+#if defined(TELA_HIP_DEV_GFX11)
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, false, b, c, false);
+#else
+  (void)a; (void)b; return c;
+#endif
+}
+
+__device__ __forceinline__ v8i mma_u8s8(v4i a, v4i b, v8i c) {
+#if defined(TELA_HIP_DEV_GFX11)
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a, true, b, c, false);
+#else
+  (void)a; (void)b; return c;
+#endif
+}
+
+__device__ __forceinline__ v8f mma_bf16(v16bf a, v16bf b, v8f c) {
+#if defined(TELA_HIP_DEV_GFX11)
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#else
+  (void)a; (void)b; return c;
+#endif
+}
+
+__device__ __forceinline__ v8f mma_f16(v16h a, v16h b, v8f c) {
+#if defined(TELA_HIP_DEV_GFX11)
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+  (void)a; (void)b; return c;
+#endif
+}
+
+// Gather even (lanes 0..15) and odd (lanes 16..31) packed u8x4 pairs into a half-wave-replicated v4i [r0..r15].
+__device__ __forceinline__ v4i pack_v4i_from_even_odd(int own0, int own1, int lane) {
+  const int other0 = __shfl_xor(own0, 16);
+  const int other1 = __shfl_xor(own1, 16);
+  const bool odd = (lane >> 4) != 0;
+  const unsigned e0 = static_cast<unsigned>(odd ? other0 : own0);
+  const unsigned o0 = static_cast<unsigned>(odd ? own0 : other0);
+  const unsigned e1 = static_cast<unsigned>(odd ? other1 : own1);
+  const unsigned o1 = static_cast<unsigned>(odd ? own1 : other1);
+#if defined(TELA_HIP_DEV_GFX11)
+  return v4i{int(__builtin_amdgcn_perm(o0, e0, 0x05010400u)),
+             int(__builtin_amdgcn_perm(o0, e0, 0x07030602u)),
+             int(__builtin_amdgcn_perm(o1, e1, 0x05010400u)),
+             int(__builtin_amdgcn_perm(o1, e1, 0x07030602u))};
+#else
+  (void)e0; (void)o0; (void)e1; (void)o1; return v4i{};
+#endif
+}
+#endif
+
+#if defined(TELA_HIP_DEV_GFX12)
 // D += A (signed int8) x B (signed int8); the int32 accumulator wraps like mma.sync without .satfinite.
 __device__ __forceinline__ v8i mma_s8(v2i a, v2i b, v8i c) {
   return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
@@ -77,7 +140,7 @@ namespace detail {
 
 template <bool ASigned, bool BSigned>
 __device__ __forceinline__ int dot4(int a, int b, int c) {
-#if defined(__gfx11__)
+#if defined(TELA_HIP_DEV_GFX11)
   return __builtin_amdgcn_sudot4(ASigned, a, BSigned, b, c, false);
 #else
 #pragma unroll

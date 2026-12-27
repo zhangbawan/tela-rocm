@@ -218,10 +218,19 @@ __host__ __device__ inline __hip_bfloat162 __floats2bfloat162_rn(float a, float 
 
 #define __trap() __builtin_trap()
 
+// Clang defines per-subtarget macros (__gfx1101__, __gfx1201__, ...) rather than family macros (__gfx11__/__gfx12__).
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx11__)
+#define TELA_HIP_DEV_GFX11 1
+#endif
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+#define TELA_HIP_DEV_GFX12 1
+#endif
+
 // CUDA's 4-way byte dot products (signed and unsigned overloads, as in CUDA): v_dot4 on gfx11/gfx12, wrapping (no
 // clamp) like dp4a.
 __device__ __forceinline__ int __dp4a(int a, int b, int c) {
-#if defined(__gfx11__) || defined(__gfx12__)
+#if defined(TELA_HIP_DEV_GFX11) || defined(TELA_HIP_DEV_GFX12)
   return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else
 #pragma unroll
@@ -230,7 +239,7 @@ __device__ __forceinline__ int __dp4a(int a, int b, int c) {
 #endif
 }
 __device__ __forceinline__ unsigned __dp4a(unsigned a, unsigned b, unsigned c) {
-#if defined(__gfx11__) || defined(__gfx12__)
+#if defined(TELA_HIP_DEV_GFX11) || defined(TELA_HIP_DEV_GFX12)
   return __builtin_amdgcn_udot4(a, b, c, false);
 #else
 #pragma unroll
