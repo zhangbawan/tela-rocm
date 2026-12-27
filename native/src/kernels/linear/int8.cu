@@ -1077,6 +1077,11 @@ struct Int8GemmArgs {
 // Low-rank sums for one output column c and rows r..r+7 in fp32 register accumulators: g[v] += mid[r+v] . up[c],
 // u[v] += mid[r+v] . up[n+c] over every branch. rank % 8 == 0 (checked on the host): 16-byte loads walk the rank.
 __device__ __forceinline__ void swiglu_branch_sums(const Int8GemmArgs& p, int r, int c, float (&g)[8], float (&u)[8]) {
+#if defined(TELA_HIP_GFX11)
+  constexpr int row_stride = 2;
+#else
+  constexpr int row_stride = 1;
+#endif
   for (int b = 0; b < p.branch_count; ++b) {
     const SwiGLUBranch br = p.branches[b];
     const __nv_bfloat16* up_g = br.up + std::size_t(c) * br.rank;
@@ -1089,7 +1094,7 @@ __device__ __forceinline__ void swiglu_branch_sums(const Int8GemmArgs& p, int r,
       for (int v = 0; v < 8; ++v) {
         __nv_bfloat16 mv[8];
         *reinterpret_cast<uint4*>(mv) =
-            __ldg(reinterpret_cast<const uint4*>(br.mid + std::size_t(min(r + v, p.m - 1)) * br.rank + k));
+            __ldg(reinterpret_cast<const uint4*>(br.mid + std::size_t(min(r + v * row_stride, p.m - 1)) * br.rank + k));
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
           const float mf = __bfloat162float(mv[e]);
@@ -1114,7 +1119,11 @@ __device__ __forceinline__ uint2 pack_f16x4(float a, float b, float c, float d) 
 // results in the freed LDS and writes them as 16-byte row chunks.
 constexpr int i8_threads = 256, i8_wrows = 64;  // 64 rows per wave
 constexpr int i8_bm = 2 * i8_wrows, i8_brows = 256, i8_bk = 64;
-constexpr int i8_ld = i8_bk + 8;  // 72-byte LDS rows: 8-byte aligned, spread banks
+#if defined(TELA_HIP_GFX11)
+constexpr int i8_ld = i8_bk + 16;  // 80-byte LDS rows: 16-byte aligned for ds_load_b128, spread banks
+#else
+constexpr int i8_ld = i8_bk + 8;   // 72-byte LDS rows: 8-byte aligned, spread banks
+#endif
 
 // Workgroup barrier ordering LDS only. __syncthreads also orders global memory, which on gfx12 invalidates the
 // vector L0 cache at every K step.
@@ -1144,7 +1153,7 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
 
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int wm = warp >> 2, wn = warp & 3;
-  const int lrow = lane & 15, lk = (lane >> 4) * 8;
+  const int lrow = lane & 15, h1 = lane >> 4, lk = h1 * 8;
   const int row0 = blockIdx.y * i8_bm, col0 = blockIdx.x * bn;
   const bool vec = (p.k % 16) == 0;
 
@@ -1230,6 +1239,24 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
   for (int k0 = 0, buf = 0; k0 < p.k; k0 += i8_bk, buf ^= 1) {
     const bool more = k0 + i8_bk < p.k;
     if (more) load_tile(k0 + i8_bk);
+#if defined(TELA_HIP_GFX11)
+    const std::int8_t* at = as(buf) + (wm * i8_wrows + lrow) * i8_ld;
+    const std::int8_t* bt = bs(buf) + (wn * wcols + lrow) * i8_ld;
+#pragma unroll
+    for (int s = 0; s < i8_bk / 16; ++s) {
+      tela_hip::wmma::v4i fa[mi_n];
+#pragma unroll
+      for (int mi = 0; mi < mi_n; ++mi) fa[mi] = tela_hip::wmma::lds_v4i(at + mi * 16 * i8_ld + s * 16);
+#pragma unroll
+      for (int b = 0; b < nb; ++b)
+#pragma unroll
+        for (int ni = 0; ni < ns; ++ni) {
+          const tela_hip::wmma::v4i fb = tela_hip::wmma::lds_v4i(bt + (b * bn + ni * 16) * i8_ld + s * 16);
+#pragma unroll
+          for (int mi = 0; mi < mi_n; ++mi) acc[b][mi][ni] = tela_hip::wmma::mma_s8(fa[mi], fb, acc[b][mi][ni]);
+        }
+    }
+#else
     const std::int8_t* at = as(buf) + (wm * i8_wrows + lrow) * i8_ld + lk;
     const std::int8_t* bt = bs(buf) + (wn * wcols + lrow) * i8_ld + lk;
 #pragma unroll
@@ -1248,6 +1275,7 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
 #pragma unroll
           for (int mi = 0; mi < mi_n; ++mi) acc[b][mi][ni] = tela_hip::wmma::mma_s8(fa[mi], fb[b][ni], acc[b][mi][ni]);
     }
+#endif
     // Keeps the smem stores after the WMMAs: hoisted above them, their wait on the loads stalls the K step.
     __builtin_amdgcn_sched_barrier(0);
     if (more) store_tile(buf ^ 1);  // the other buffer: its last readers finished before the previous barrier
@@ -1267,7 +1295,8 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
 #pragma unroll
   for (int mi = 0; mi < mi_n; ++mi)
 #pragma unroll
-    for (int v = 0; v < 8; ++v) xs[mi][v] = p.x_scale[min(row0 + wm * i8_wrows + mi * 16 + lk + v, p.m - 1)];
+    for (int v = 0; v < 8; ++v)
+      xs[mi][v] = p.x_scale[min(row0 + wm * i8_wrows + mi * 16 + tela_hip::wmma::d_row(lane, v), p.m - 1)];
   if constexpr (E == Int8Epi::qkv_rope) {
     // Per 16-row slice of each wave: the 32 x 256 fp32 results go to smem, then each wave norms and rotates 4 whole
     // rows (the head spans all four n waves), in the CUDA kernel's lane order so its fmaf chain and xor tree match.
@@ -1297,7 +1326,7 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
       for (int ni = 0; ni < ns; ++ni)
 #pragma unroll
         for (int v = 0; v < 8; ++v)
-          f32[(wm * 16 + lk + v) * f_ld + wn * wcols + ni * 16 + lrow] =
+          f32[(wm * 16 + tela_hip::wmma::d_row(lane, v)) * f_ld + wn * wcols + ni * 16 + lrow] =
               __fadd_rn(__fmul_rn(__fmul_rn(float(acc[0][mi][ni][v]), xs[mi][v]), ws[ni]), bias[ni]);
       lds_barrier();
 #pragma unroll
@@ -1379,7 +1408,8 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
 #pragma unroll
       for (int mi = 0; mi < mi_n; ++mi) {
         float lr_g[8] = {}, lr_u[8] = {};
-        if constexpr (Branched) swiglu_branch_sums(p, row0 + wm * i8_wrows + mi * 16 + lk, c, lr_g, lr_u);
+        if constexpr (Branched)
+          swiglu_branch_sums(p, row0 + wm * i8_wrows + mi * 16 + tela_hip::wmma::d_row(lane, 0), c, lr_g, lr_u);
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
           float out;
@@ -1394,7 +1424,7 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
           } else {
             out = float(acc[0][mi][ni][v]) * xs[mi][v] * ws0 + bias0;
           }
-          *reinterpret_cast<__nv_bfloat16*>(stage + (mi * 16 + lk + v) * st_ld + (j * 16 + lrow) * 2) =
+          *reinterpret_cast<__nv_bfloat16*>(stage + (mi * 16 + tela_hip::wmma::d_row(lane, v)) * st_ld + (j * 16 + lrow) * 2) =
               __float2bfloat16_rn(out);
         }
       }
