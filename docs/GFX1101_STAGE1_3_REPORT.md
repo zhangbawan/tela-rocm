@@ -215,3 +215,58 @@ Header: `wall_s=35.097 kernel_s=4.558 launches=2317 kernels=49`
 - **1:1 crop verdict (`f0`, `f19`, `f38` + 256×256 crops):** **0 defects on 1:1 start/mid/end crops.** Matches Stage 3 cleanly (`45.83 dB PSNR`).
 
 All top-5 GPU kernels now run on native RDNA3 (`gfx1101`) WMMA instructions. Remaining optional wins are tuning `w4a8_wmma.cuh` tile shapes/K-loop scheduling (now 61.5% of profiled kernel time) or testing `minimax_h3_video_vae_int8_convrot.safetensors` / `pika_h3_flex_ref2va_v1_bf16.safetensors` for canonical `Ref2VA` + `--spark on` runs.
+
+---
+
+## Stage 5 — DiT Squeezing & Short-Drama Workflow Verification (`ba395a5`, `eccbc70`)
+
+### Commits
+
+| Commit | Change |
+| --- | --- |
+| `ba395a5` | `hip: pack swiglu_quant half0, use waves_per_eu(8), v4u LDS writes and fb ping-pong on gfx1101` (`native/src/kernels/linear/w4a8_wmma.cuh`) |
+| `eccbc70` | `hip: cut exact_sparse_wmma spills 98% via LDS Q, unified loop and RDNA3 intrinsics` (`native/src/kernels/attn/spark/exact.cu`) |
+
+### Kernel Resource & Microbenchmark Deltas
+
+- **`w4a8_wmma.cuh` (`Epi=3 swiglu_quant` + `run_mainloop`):**
+  - Packed `half0` into `uint32_t half0_pk[2][2][4]` and streamed pass-1 SwiGLU directly into `s1`, unlocked `amdgpu_waves_per_eu(8)` (`255 VGPRs, 5 w/SIMD, 1 CTA/WGP` → `192 VGPRs, 136 B/lane spill outside loop, 8 w/SIMD, 2 CTAs/WGP`), switched LDS writes to `v4u` (`ds_write_b128`), and ping-ponged `fb` with `sched_barrier(0)`.
+  - A/B on canonical `512×512 · 39f` warm cache (`TELA_HIP_PROFILE`):
+    - Stage 4 baseline (`waves=4`, `v2u`): `Epi=3 1,185.93 ms`, `Epi=1 831.52 ms`, `Epi=0 783.92 ms`, sum `2,801.36 ms`, `sample_ms=20,667.4`.
+    - Opt1 (`half0_pk`, `waves=8`, `v4u`): `Epi=3 1,075.66 ms`, `Epi=1 840.22 ms`, `Epi=0 788.96 ms`, sum `2,704.84 ms`, `sample_ms=20,119.7`.
+    - Opt2 (`half0_pk`, `waves=8`, `v2u`): `Epi=3 1,076.99 ms`, `Epi=1 842.06 ms`, `Epi=0 790.88 ms`, sum `2,709.93 ms`, `sample_ms=20,135.3` (`v4u` beat `v2u` on all three).
+    - Opt3 (`half0_pk`, `waves=8`, `v4u`, `fb` ping-pong + `sched_barrier(0)`): `Epi=3 1,075.36 ms` (`-110.6 ms`, **`-9.3%`**), `Epi=1 840.16 ms`, `Epi=0 786.02 ms`, sum `2,701.54 ms`, `sample_ms=20,083.2` (`-584 ms`).
+  - `test_kernels_linear_w4a8.exe`: PASS all cases with identical `rel_l2`.
+- **`spark/exact.cu` (`exact_sparse_wmma`, `exact_dense_wmma<8>`):**
+  - Replaced `ptx::ex2`/`pack_u8`/`__dp4a`/`fmaf` with native RDNA3 intrinsics (`__builtin_amdgcn_exp2f`, `cvt_pk_u8_f32`, `sad_u8`, in-place `v_fma_f32`), staged `Q` in LDS (`stage_wave_q`), and unified routed-block + summary-group loops in `exact_sparse_wmma`.
+  - `exact_sparse_wmma`: **`256 VGPRs, 420 B/lane, 272 spills, 3 w/SIMD`** → **`256 VGPRs, 24 B/lane (-94.3%), 5 spills (-98.2%), 3 w/SIMD`**, LDS `42,240 B`.
+  - `exact_dense_wmma<8>`: `219 VGPRs, 0 spills, 6 w/SIMD` → `223 VGPRs, 0 spills, 6 w/SIMD` (same occupancy, 0 spills).
+  - `test_kernels_attn_quad_overflow` (`rel_l2=1.9605e-03 / 2.1411e-03`) & `test_kernels_attn_reblock_large` (`spark_e2e rel_l2=2.776e-03`): PASS.
+
+### Stage 5 Canonical Regression (`512×512 · 39f`, Warm Cache)
+
+| Run | `sample_ms` | Reported `dit` | `vae` | `total` | Peak VRAM | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Stage 4 unprofiled (`cuda_graph=ON`) | 20,718.7 ms | 13.88 s | 5.76 s | 35.67 s | 10.40 GiB | Baseline |
+| Stage 5 unprofiled (`cuda_graph=ON`) | **20,178.5 ms** | **13.52 s** | 5.77 s | 35.71 s | 10.40 GiB | `-540 ms` real DiT (`PSNR = inf dB` vs Stage 4) |
+| Stage 5 profiled (`cuda_graph=ON`) | 20,241.5 ms | 20.23 s | 5.80 s | 35.51 s | 10.40 GiB | `kernel_s=4.499 s`, `Epi=3=1,082.5 ms` |
+| Stage 5 unprofiled (`cuda_graph=OFF`) | 20,242.9 ms | 13.57 s | 5.77 s | 35.55 s | 10.40 GiB | Graph vs eager delta only `64 ms` (`~10 ms/step`) |
+
+- **Audio & 1:1 visual verdict:** `mean_volume: -19.1 dB`, `max_volume: -2.6 dB`, **`PSNR = inf dB`** vs Stage 4 (bit-exact video stream), **0 defects on 1:1 start/mid/end crops**.
+- **`sample_ms` vs `dit` finding:** Reported unprofiled `dit` (`13.52 s`) counts only 4 of the 6 steps (`~3.38 s × 4`), while `other` absorbs ~2 steps (`~6.66 s`) + load; `TELA_HIP_PROFILE` reports all 6 steps (`20.23 s`), matching true wall-clock `sample_ms` (`20.18–20.24 s`).
+
+### Real Short-Drama Workflow Verification (Zero Downloads, Already-Installed Weights)
+
+1. **Workflow A — White-Model Motion Guide Ref2VA + `--spark on` (`512×768 · 73f`, `3.04 s`):**
+   - Inputs: `char_ref.png` (`<Picture 1>`) + synthetic articulated mannequin guide `white_model_guide_73f.mp4` (`<Video 1>`) + 6-section H3 Ref2VA prompt, bare 6 steps (`--lora none`), `minimax-h3-ref2va-int4.safetensors`.
+   - Performance: **`160.85 s` total** (`enc=26.27 s` cold 32B + guide VAE, **`dit=110.46 s`**, **`vae=14.11 s`**, `other=10.0 s`), **`50/50` resident (`0/50` streamed)**, `qkv_chunk=2048`, `peak_vram=11.12 GiB` (`11,681 MiB`).
+   - Spark verified firing in `H:\DevCache\stage5_workflow\workflow_a_profile.tsv` (`kernel_s=99.918 s`, `23,921` launches): `w4a8 Epi=3` `22.91%`, `Epi=1` `19.58%`, `Epi=0` `16.68%`, **`spark::exact_sparse_wmma` `12.94%` (`12,934 ms`, 200 launches)**, `attend_dense_wmma` `7.40%`, **`spark::exact_dense_wmma` `5.38%` (`5,371 ms`, 200 launches)**, `conv::implicit_gemm_kernel<Format=1>` `4.72%`, `flash::attend_wmma` `1.82%`.
+   - Media & visual verdict (`H:\DevCache\stage5_workflow\wm_ref2va_73f.mp4`): `512×768`, `73f`, `24 fps`, `3.04 s`, audio `mean=-21.1 dB / max=-3.2 dB`, clear lip-synced *"Hi everyone, welcome back to the next scene."* Right-hand wave follows the white-model timing with zero mannequin bleed-through; minor expected motion softness on the waving hand fingers (bare 6 steps without turbo LoRA). 1:1 face crops (`f0`, `f36`, `f72`): 0 defects.
+2. **Workflow B — Multi-Segment Lossless Latent Stitching (`--extend` + `tela decode`):**
+   - `seg1.safetensors` (`512×512 · 39f`, `--decode=off`): `39.66 s` (`enc=12.64 s`, `sample_ms=18.03 s`, `peak_vram=10.35 GiB`, `50/50` resident).
+   - `seg2.safetensors` (`--extend seg1.safetensors:39 --frames 90 --spark on --decode=off`): `67.39 s` (`enc=13.64 s`, `sample_ms=44.63 s`, `keyframe_ms=1.2 ms`, `peak_vram=10.74 GiB`, `50/50` resident).
+     - Note: locked A+V `--extend` requires length `39 + 51k` (`39, 90, 141, ...`); `:17` is rejected upfront with an explicit message suggesting `:39`, `:no-audio`, or `:soft`.
+   - `tela decode seg1.safetensors seg2.safetensors -o stitched.mp4`: `22.09 s` (`decode_ms=21.81 s`, `overlaps=[39]`, `90f = 3.75 s @ 24 fps`, audio `mean=-20.8 dB / max=-4.6 dB`).
+   - Media & visual verdict (`H:\DevCache\stage5_workflow\stitched.mp4`): Seamless two-line dialogue (*"We should leave before the rain starts."* → *"Meet me outside in five minutes."*), zero jump or flicker across the frame-39 seam, consistent voice timbre, natural cup grip, and 0 defects on 1:1 crops (`f0`, `f38`, `f40`, `t=3.5s`).
+3. **Keyframe Flag Probe (`--first-frame` / `--last-frame` on `minimax-h3-ref2va-int4.safetensors`):**
+   - `--dry-run` exits `0` (accepted by CLI validator; for dedicated first/last-frame interpolation quality, pair with `minimax-h3-fl2va-int4.safetensors`).
