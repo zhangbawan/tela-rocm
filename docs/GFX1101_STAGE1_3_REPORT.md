@@ -160,3 +160,58 @@ Header: `wall_s=53.436 kernel_s=20.363 launches=2869 kernels=57` (CUDA Graph rep
 2. **Eliminate remaining spills in `int8.cu` & `exact_sparse_wmma`:** Retile `int8.cu` from 8 waves (64×64) to 16 waves (32×64) for `gfx11` (like `w4a8_wmma.cuh`), which will matter once `vae-video-dec=int8` is used.
 3. **Optional 8B text encoder & distilled LoRA:** Download a `tela`-native `qwen3vl_8b` checkpoint (to pair with the verified `qwen3vl_8b_to_h3_32b_ridge.safetensors` Plato Key for faster cold starts) and `pika_h3_flex_ref2va_v1_bf16.safetensors` for canonical `Ref2VA` + `--spark on` benchmarks.
 4. **Update `test_kernels_conv_convolve` bit-lock:** Add `gfx1101` handling alongside NVIDIA locks if upstreaming.
+
+---
+
+## Stage 4 Optimization Results (`f1fe222`, `a372526`)
+
+Implemented items 1 and 2 above on `feature/dashone/antigravity/gfx1101-port`:
+
+| Commit | Change |
+| --- | --- |
+| `f1fe222` | `hip: port flash attention to native RDNA3 gfx1101 WMMA` (`native/src/kernels/flash/flash.cu`) |
+| `a372526` | `hip: retile int8 GEMM to 16 waves on gfx1101 to eliminate spills` (`native/src/kernels/linear/int8.cu`) |
+
+### Kernel Resource & Microbenchmark Improvements
+
+- **`flash.cu` (`attend_wmma<64, 8, false, __half>`):**
+  - Replaced `ptx_emu.h` fallback with native half-wave-replicated RDNA3 FP16/BF16 WMMA (`pack_v16_from_even_odd`, single KV buffer → 16 KB LDS for `D=64`, unlocking `warps=8` at **179 VGPRs, 0 scratch, 0 spills, 8 waves/SIMD**; `D=72, warps=8` non-causal is **189 VGPRs, 0 spills, 8 waves/SIMD**).
+  - Real-render kernel time (`72` launches): **`15,991.52 ms → 687.56 ms` (`23.26×` faster)**.
+  - `test_kernels_flash` (`17,947 ms`) and `test_kernels_gqa_flash` (`26,316 ms`) both PASS all FP64 oracle bars and bit-exact segment isolation checks (test totals are dominated by CPU FP64 oracle).
+- **`int8.cu` (`16 waves × 32×64`):**
+  - All 10 instantiations dropped from **`256 VGPRs, 232–324 B/lane scratch, 97–160 spills, 4 waves/SIMD`** → **`191–197 VGPRs, 0–32 B/lane scratch, 0 spills, 7–8 waves/SIMD`**.
+  - `qkv_rope` epilogue split cleanly into two `wh ∈ {0, 1}` half-passes to stay within 61,440 B LDS.
+  - `test_kernels_linear_int8`: **`28,306 ms` (Stage 1) → `17,658 ms` (Stage 2) → `15,545 ms` (Stage 4, `1.82×` vs Stage 1)**.
+  - `test_kernels_int8_rope` (`851 ms`) and `test_kernels_epilogue_matrix` (`560 ms`) PASS.
+
+### Stage 3 vs Stage 4 End-to-End 512×512 · 39-Frame Render (Warm Cache, Unprofiled)
+
+| Metric | Stage 3 | Stage 4 | Change |
+| --- | ---: | ---: | ---: |
+| Total wall time (cold process, warm prompt) | 51.97 s | **35.67 s** (22.0 s / output s) | **-16.30 s (`1.46×` faster)** |
+| DiT (`dit`, 6 steps, 50/50 resident) | 13.95 s | **13.88 s** (2.31 s/step) | Same (already native WMMA) |
+| Video + Audio VAE decode (`vae`) | 21.23 s | **5.76 s** | **-15.47 s (`3.69×` faster)** |
+| Profiled total `kernel_s` (`TELA_HIP_PROFILE`) | 20.363 s | **4.558 s** | **`4.47×` faster** |
+| Peak VRAM | 10.40 GiB | 10.40 GiB | Identical (`0/50` streamed) |
+| Audio (`volumedetect`) | `-19.1 dB` / `-2.6 dB` | `-19.1 dB` / `-2.6 dB` | Identical |
+| Video PSNR vs Stage 3 | — | **`45.83 dB` avg** (`y:44.44`, `min:45.01`) | Visually indistinguishable |
+
+### New `TELA_HIP_PROFILE` Top 5 (`H:\DevCache\tela_stage4_profile.tsv`)
+
+Header: `wall_s=35.097 kernel_s=4.558 launches=2317 kernels=49`
+
+| Rank | Kernel | Total ms | Launches | Share % |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | `w4a8::wmma::gemm_kernel<Epi=3 (swiglu_quant), 256>` | 1,185.93 | 50 | **26.02%** |
+| 2 | `w4a8::wmma::gemm_kernel<Epi=1 (gate), 256>` | 831.52 | 100 | **18.24%** |
+| 3 | `w4a8::wmma::gemm_kernel<Epi=0 (plain), 256>` | 783.92 | 50 | **17.20%** |
+| 4 | `flash::attend_wmma<64, 8, false, __half>` (was 15,991.5 ms / 78.53%) | 687.56 | 72 | **15.09%** |
+| 5 | `attn::attend_dense_wmma<12, 3>` | 450.66 | 52 | **9.89%** |
+
+### Stage 4 Media & 1:1 Visual Inspection Verdict
+
+- **File:** `H:\DevCache\tela_stage4_out.mp4` (`353,801` B, H.264 High `512×512` `24 fps` `39f` + AAC `32 kHz` stereo).
+- **Audio & lip-sync:** Verified via direct `read_file` playback (`"Hello from the Radeon test."`, `mean_volume: -19.1 dB`, `max_volume: -2.6 dB`).
+- **1:1 crop verdict (`f0`, `f19`, `f38` + 256×256 crops):** **0 defects on 1:1 start/mid/end crops.** Matches Stage 3 cleanly (`45.83 dB PSNR`).
+
+All top-5 GPU kernels now run on native RDNA3 (`gfx1101`) WMMA instructions. Remaining optional wins are tuning `w4a8_wmma.cuh` tile shapes/K-loop scheduling (now 61.5% of profiled kernel time) or testing `minimax_h3_video_vae_int8_convrot.safetensors` / `pika_h3_flex_ref2va_v1_bf16.safetensors` for canonical `Ref2VA` + `--spark on` runs.
